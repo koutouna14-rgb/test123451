@@ -1,0 +1,73 @@
+import de.pianoman911.playerculling.core.freecam.*;
+import java.util.*;
+public class T {
+  static final int AIR=0, STONE=1, DEEP=2, CHEST=3, ORE=4, GRASS=5, WATER=6;
+  static void check(boolean b,String m){ if(!b){ throw new AssertionError(m);} System.out.println("ok "+m);}
+  public static void main(String[] a){
+    BlockClassifier cls = new BlockClassifier(){
+      public int airId(){return AIR;}
+      public boolean isAir(int i){return i==AIR;}
+      public boolean isNonRoof(int i){return i==AIR||i==WATER;}
+      public boolean isFillable(int i){return i==STONE||i==DEEP||i==GRASS;}
+    };
+    // heightmap roundtrip
+    int[] h=new int[256]; for(int i=0;i<256;i++) h[i]=(i*7)%385;
+    check(Arrays.equals(h,HeightmapCodec.unpack(HeightmapCodec.pack(h,384),384)),"heightmap roundtrip");
+    check(HeightmapCodec.pack(h,384).length==37,"heightmap 37 longs");
+    // state machine
+    ProtectionState ps=new ProtectionState(48,0);
+    ps.update(60,false,false); check(ps.isActive(),"on at surface");
+    ps.update(47,false,false); check(ps.isActive(),"hysteresis keeps on");
+    ps.update(30,false,false); check(!ps.isActive(),"off mid without look/path");
+    ps.update(30,true,false); check(ps.isActive(),"on when looking up");
+    ps.update(-5,true,true); check(!ps.isActive(),"off deep");
+    // masking: 24 sections minY=-64; stone up to y=63 with cave+chest+ore, grass at 63
+    int minY=-64; int[][] secs=new int[24][];
+    for(int s=0;s<24;s++){ int top=minY+s*16; if(top>63) continue; secs[s]=new int[4096];
+      for(int ly=0;ly<16;ly++){int y=top+ly; for(int i=0;i<256;i++) secs[s][ly<<8|i]= y>63?AIR: y==63?GRASS: y<0?DEEP:STONE;}}
+    // cave at y 10..13 x 4..9 z 4..9, chest, ore
+    for(int y=10;y<=13;y++)for(int z=4;z<=9;z++)for(int x=4;x<=9;x++) secs[(y-minY)>>4][((y-minY)&15)<<8|z<<4|x]=AIR;
+    secs[(11-minY)>>4][((11-minY)&15)<<8|5<<4|5]=CHEST;
+    secs[(0-minY)>>4][(0)<<8|1<<4|1]=ORE;
+    FreecamParams p=new FreecamParams(40,-64,true,6,STONE);
+    ChunkMasker m=new ChunkMasker(cls,p);
+    int[][] c1=new int[24][]; for(int i=0;i<24;i++) c1[i]=secs[i]==null?null:secs[i].clone();
+    var r=m.mask(c1,minY,minY,40,ChunkMasker.Reveal.NONE);
+    check(r.changed(),"changed");
+    boolean bad=false; for(int y=minY;y<=40;y++)for(int i=0;i<256;i++){int id=c1[(y-minY)>>4][((y-minY)&15)<<8|i]; if(id==AIR||id==CHEST||id==ORE) bad=true;}
+    check(!bad,"no air/chest/ore below ceiling");
+    check(c1[(11-minY)>>4][((11-minY)&15)<<8|5<<4|5]==STONE || c1[(11-minY)>>4][((11-minY)&15)<<8|5<<4|5]==DEEP,"chest replaced by rock");
+    check(c1[(50-minY)>>4][((50-minY)&15)<<8]==STONE,"above ceiling untouched");
+    check(r.fullyMasked()[0]&&r.fullyMasked()[3],"low sections fully masked");
+    check(!r.fullyMasked()[6],"section crossing ceiling not full");
+    // reveal keeps cave
+    int[][] c2=new int[24][]; for(int i=0;i<24;i++) c2[i]=secs[i]==null?null:secs[i].clone();
+    m.mask(c2,minY,minY,40,(x,y,z)->Math.abs(x-6)<=3&&Math.abs(z-6)<=3&&y>=8&&y<=15);
+    check(c2[(11-minY)>>4][((11-minY)&15)<<8|5<<4|5]==CHEST,"reveal keeps chest");
+    // air mode
+    var m0=new ChunkMasker(cls,new FreecamParams(40,-64,false,6,STONE));
+    int[][] c3=new int[24][]; for(int i=0;i<24;i++) c3[i]=secs[i]==null?null:secs[i].clone();
+    m0.mask(c3,minY,minY,40,ChunkMasker.Reveal.NONE);
+    check(c3[0][0]==AIR,"air mode fills air");
+    // open sky column untouched: water column
+    int[][] c4=new int[24][]; for(int i=0;i<24;i++) c4[i]=secs[i]==null?null:secs[i].clone();
+    for(int y=20;y<=63;y++) c4[(y-minY)>>4][((y-minY)&15)<<8|15<<4|15]=WATER;
+    for(int y=0;y<20;y++) ;
+    m.mask(c4,minY,minY,40,ChunkMasker.Reveal.NONE);
+    check(c4[(30-minY)>>4][((30-minY)&15)<<8|15<<4|15]==WATER,"water above floor stays");
+    // terrain fake
+    int[][] c5=new int[24][]; for(int i=0;i<24;i++) c5[i]=secs[i]==null?null:secs[i].clone();
+    c5[(70-minY)>>4]=new int[4096]; c5[(70-minY)>>4][0]=CHEST; // not in this test height
+    check(m.fakeTerrain(c5,minY,20),"fake terrain changed");
+    boolean chest=false; for(int[] sec:c5) if(sec!=null) for(int id:sec) if(id==CHEST||id==ORE) chest=true;
+    // chest at y=11 is below floor 20 so remains; above floor none
+    check(c5[(70-minY)>>4][0]==AIR,"above fake top air");
+    // light
+    BitSet y=new BitSet(),e=new BitSet(); y.set(1);y.set(2);y.set(10); List<byte[]> arr=new ArrayList<>(List.of(new byte[1],new byte[2],new byte[3]));
+    boolean[] ms=new boolean[24]; ms[0]=true; ms[1]=true; ms[5]=true;
+    var out=LightMasker.mask(y,e,arr,ms);
+    check(out.size()==1&&out.get(0).length==3,"light arrays kept only unmasked");
+    check(!y.get(1)&&!y.get(2)&&y.get(10)&&e.get(1)&&e.get(2)&&e.get(6),"light masks");
+    System.out.println("ALL PASS");
+  }
+}

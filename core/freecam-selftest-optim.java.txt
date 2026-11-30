@@ -1,0 +1,602 @@
+import java.util.ArrayDeque;
+import java.util.Arrays;
+import java.util.HashSet;
+import java.util.Set;
+import de.pianoman911.playerculling.core.freecam.*;
+import java.util.*;
+
+/**
+ * Differential test: the optimized freecam core classes must give exactly the same results as the original
+ * implementations (kept below as *Ref classes). Run: java -cp out O   (add "bench" for a micro benchmark)
+ */
+public class O {
+  static int checks = 0;
+  static void check(boolean b, String m) { checks++; if (!b) throw new AssertionError(m); }
+
+  // ── classifier with random properties ────────────────────────────────
+  static BlockClassifier classifier(Random r, int ids) {
+    boolean[] nonRoof = new boolean[ids], fillable = new boolean[ids];
+    nonRoof[0] = true;
+    for (int i = 1; i < ids; i++) { nonRoof[i] = r.nextInt(5) == 0; fillable[i] = !nonRoof[i] && r.nextInt(3) != 0; }
+    return new BlockClassifier() {
+      public int airId() { return 0; }
+      public boolean isAir(int i) { return i == 0; }
+      public boolean isNonRoof(int i) { return nonRoof[i]; }
+      public boolean isFillable(int i) { return fillable[i]; }
+    };
+  }
+
+  static int[][] randomChunk(Random r, int sections, int ids, int style) {
+    int[][] s = new int[sections][];
+    int surface = r.nextInt(sections * 16);
+    for (int i = 0; i < sections; i++) {
+      if (r.nextInt(6) == 0) continue; // null = all air
+      s[i] = new int[4096];
+      for (int ly = 0; ly < 16; ly++) for (int c = 0; c < 256; c++) {
+        int y = i * 16 + ly;
+        int v;
+        if (style == 0) v = r.nextInt(ids);                         // noise
+        else if (style == 1) v = y > surface ? 0 : 1 + r.nextInt(Math.min(3, ids - 1)); // few ids, many ties
+        else v = y > surface + (c % 7) ? 0 : (r.nextInt(20) == 0 ? r.nextInt(ids) : 1 + (y / 9) % (ids - 1)); // layered
+        s[i][ly << 8 | c] = v;
+      }
+    }
+    return s;
+  }
+
+  static int[][] copy(int[][] a) { int[][] o = new int[a.length][]; for (int i = 0; i < a.length; i++) o[i] = a[i] == null ? null : a[i].clone(); return o; }
+  static boolean same(int[][] a, int[][] b) {
+    if (a.length != b.length) return false;
+    for (int i = 0; i < a.length; i++) {
+      // a null section and an all-air section are the same chunk, but we also want identical allocation behaviour
+      if ((a[i] == null) != (b[i] == null)) return false;
+      if (a[i] != null && !Arrays.equals(a[i], b[i])) return false;
+    }
+    return true;
+  }
+
+  public static void main(String[] args) {
+    if (args.length > 0 && args[0].equals("bench")) { bench(); return; }
+    packedSet();
+    flood();
+    shell();
+    masker();
+    System.out.println("Optimization equivalence PASS (" + checks + " checks)");
+  }
+
+  // ── PackedSet vs HashSet ─────────────────────────────────────────────
+  static void packedSet() {
+    Random r = new Random(1);
+    for (int round = 0; round < 300; round++) {
+      PackedSet p = new PackedSet(r.nextInt(50));
+      HashSet<Long> h = new HashSet<>();
+      int n = r.nextInt(3000);
+      List<Long> order = new ArrayList<>();
+      for (int i = 0; i < n; i++) {
+        long k = r.nextInt(8) == 0 ? 0L : (r.nextBoolean() ? r.nextLong() : r.nextInt(500) - 250);
+        check(p.add(k) == h.add(k), "add result");
+        order.add(k);
+      }
+      check(p.size() == h.size() && p.isEmpty() == h.isEmpty(), "size");
+      for (long k : h) check(p.contains(k) && p.contains((Object) k), "contains member");
+      for (int i = 0; i < 200; i++) { long k = r.nextLong(); check(p.contains(k) == h.contains(k), "contains random"); }
+      check(p.contains(0L) == h.contains(0L), "zero");
+      Set<Long> it = new HashSet<>(); int cnt = 0; for (long k : p) { it.add(k); cnt++; }
+      check(it.equals(h) && cnt == h.size(), "iterator");
+      Set<Long> fe = new HashSet<>(); p.forEachLong(fe::add);
+      check(fe.equals(h), "forEachLong");
+      check(p.equals(h) && h.equals(p), "equals hashset");
+      // same content, other insertion order
+      PackedSet q = new PackedSet(); Collections.shuffle(order, r); for (long k : order) q.add(k);
+      check(p.equals(q) && q.equals(p) && p.contentHash() == q.contentHash(), "equals other order");
+      if (!h.isEmpty()) {
+        PackedSet d = new PackedSet(); boolean skipped = false;
+        for (long k : h) { if (!skipped) { skipped = true; continue; } d.add(k); }
+        check(!p.equals(d) && !d.equals(p), "not equal with one missing");
+        d.add(r.nextLong() | 1L); // different element (almost surely)
+        check(!p.equals(d) || h.contains(d.iterator().next()), "not equal swapped");
+      }
+    }
+  }
+
+  // ── flood fill ───────────────────────────────────────────────────────
+  static void flood() {
+    Random r = new Random(2);
+    for (int round = 0; round < 1500; round++) {
+      long seed = r.nextLong();
+      int dens = 40 + r.nextInt(55);
+      int sx = r.nextInt(5) == 0 ? 0 : r.nextInt(200) - 100, sy = r.nextInt(5) == 0 ? 0 : r.nextInt(380) - 64, sz = r.nextInt(5) == 0 ? 0 : r.nextInt(200) - 100;
+      int radius = 1 + r.nextInt(40), nodes = 1 + r.nextInt(r.nextBoolean() ? 60 : 4000);
+      int target = r.nextInt(3) == 0 ? Integer.MAX_VALUE : sy + r.nextInt(40) - 5;
+      List<Long> callsA = new ArrayList<>(), callsB = new ArrayList<>();
+      RevealFieldRef.Passable pa = (x, y, z) -> { callsA.add(RevealField.pack(x, y, z)); return open(seed, dens, sx, sy, sz, x, y, z); };
+      RevealField.Passable pb = (x, y, z) -> { callsB.add(RevealField.pack(x, y, z)); return open(seed, dens, sx, sy, sz, x, y, z); };
+      RevealFieldRef.Flood a = RevealFieldRef.flood(sx, sy, sz, radius, nodes, target, pa);
+      RevealField.Flood b = RevealField.flood(sx, sy, sz, radius, nodes, target, pb);
+      check(callsA.equals(callsB), "passable call sequence identical");
+      check(a.air().equals(b.air()) && b.air().equals(a.air()), "flood air set");
+      check(a.maxY() == b.maxY() && a.exhausted() == b.exhausted() && a.reachedTarget() == b.reachedTarget(), "flood flags");
+    }
+  }
+
+  static boolean open(long seed, int dens, int sx, int sy, int sz, int x, int y, int z) {
+    if (x == sx && y == sy && z == sz) return true;
+    long h = (x * 73856093L) ^ (y * 19349663L) ^ (z * 83492791L) ^ seed;
+    h *= 0x9E3779B97F4A7C15L; h ^= h >>> 31;
+    return Math.floorMod(h, 100) < dens;
+  }
+
+  static void shell() {
+    Random r = new Random(3);
+    for (int round = 0; round < 400; round++) {
+      int sx = r.nextInt(100) - 50, sy = r.nextInt(300) - 64, sz = r.nextInt(100) - 50;
+      long seed = r.nextLong();
+      RevealFieldRef.Flood a = RevealFieldRef.flood(sx, sy, sz, 12, 600, Integer.MAX_VALUE, (x, y, z) -> open(seed, 70, sx, sy, sz, x, y, z));
+      RevealField.Flood b = RevealField.flood(sx, sy, sz, 12, 600, Integer.MAX_VALUE, (x, y, z) -> open(seed, 70, sx, sy, sz, x, y, z));
+      int sh = r.nextInt(4);
+      Set<Long> ra = RevealFieldRef.withShell(a.air(), sh);
+      Set<Long> rb = RevealField.withShell(b.air(), sh);
+      check(ra.equals(rb) && rb.equals(ra), "shell equal (packed input)");
+      Set<Long> rc = RevealField.withShell(a.air(), sh); // HashSet input path
+      check(ra.equals(rc), "shell equal (HashSet input)");
+    }
+    Set<Long> origin = new HashSet<>(List.of(RevealField.pack(0, 0, 0)));
+    check(RevealFieldRef.withShell(origin, 2).equals(RevealField.withShell(origin, 2)), "shell around origin (zero key)");
+  }
+
+  // ── masking ──────────────────────────────────────────────────────────
+  static void masker() {
+    Random r = new Random(4);
+    for (int round = 0; round < 500; round++) {
+      int sections = switch (r.nextInt(4)) { case 0 -> 1 + r.nextInt(4); case 1 -> 24; default -> 4 + r.nextInt(30); };
+      int ids = 2 + r.nextInt(14);
+      BlockClassifier cls = classifier(r, ids);
+      int minY = r.nextBoolean() ? -64 : (r.nextInt(8) - 2) * 16;
+      int fallback = 1 + r.nextInt(ids - 1);
+      boolean smart = r.nextInt(4) != 0;
+      FreecamParams p = new FreecamParams(minY + r.nextInt(sections * 16), minY, smart, 6, fallback);
+      ChunkMasker neu = new ChunkMasker(cls, p);
+      ChunkMaskerRef old = new ChunkMaskerRef(cls, p);
+      int[][] base = randomChunk(r, sections, ids, r.nextInt(3));
+
+      // column scans
+      check(Arrays.equals(neu.topSolid(copy(base), minY), old.topSolid(copy(base), minY)), "topSolid");
+      check(Arrays.equals(HeightmapCodec.compute(copy(base), cls, false), HeightmapCodecRef.compute(copy(base), cls, false)), "heightmap compute");
+
+      // mask with and without a reveal
+      int hideTo = minY + r.nextInt(sections * 16 + 20) - 10;
+      long rs = r.nextLong(); int rd = r.nextInt(30);
+      boolean useReveal = r.nextBoolean();
+      List<Long> callsA = new ArrayList<>(), callsB = new ArrayList<>();
+      int cx = r.nextInt(100), cz = r.nextInt(100);
+      ChunkMaskerRef.Reveal ra = useReveal ? (x, y, z) -> { callsA.add(RevealField.pack(x, y, z)); return Math.floorMod((x * 31L + y * 17L + z * 13L) ^ rs, 100) < rd; } : ChunkMaskerRef.Reveal.NONE;
+      ChunkMasker.Reveal rb = useReveal ? (x, y, z) -> { callsB.add(RevealField.pack(x, y, z)); return Math.floorMod((x * 31L + y * 17L + z * 13L) ^ rs, 100) < rd; } : ChunkMasker.Reveal.NONE;
+      int[][] ca = copy(base), cb = copy(base);
+      ChunkMaskerRef.Result xa = old.mask(ca, minY, minY, hideTo, ra);
+      ChunkMasker.Result xb = neu.mask(cb, minY, minY, hideTo, rb);
+      check(xa.changed() == xb.changed() && Arrays.equals(xa.fullyMasked(), xb.fullyMasked()), "mask result");
+      check(same(ca, cb), "mask blocks");
+      check(callsA.equals(callsB), "reveal call sequence identical");
+
+      // terrain fake (on the masked data, like NmsFreecam does)
+      int floor = minY + r.nextInt(sections * 16 + 10) - 5;
+      boolean fa = old.fakeTerrain(ca, minY, floor), fb = neu.fakeTerrain(cb, minY, floor);
+      check(fa == fb, "fakeTerrain changed");
+      check(same(ca, cb), "fakeTerrain blocks");
+      check(Arrays.equals(HeightmapCodec.compute(cb, cls, false), HeightmapCodecRef.compute(ca, cls, false)), "heightmap after fake");
+
+      // fakeTerrain alone on the untouched chunk
+      int[][] da = copy(base), db = copy(base);
+      check(old.fakeTerrain(da, minY, floor) == neu.fakeTerrain(db, minY, floor) && same(da, db), "fakeTerrain on raw chunk");
+    }
+  }
+
+  // ── micro benchmark (not part of the CI run) ─────────────────────────
+  static void bench() {
+    Random r = new Random(5);
+    BlockClassifier cls = classifier(r, 12);
+    int minY = -64, sections = 24;
+    FreecamParams p = new FreecamParams(40, minY, true, 6, 1);
+    ChunkMasker neu = new ChunkMasker(cls, p);
+    ChunkMaskerRef old = new ChunkMaskerRef(cls, p);
+    int[][][] chunks = new int[64][][];
+    for (int i = 0; i < chunks.length; i++) chunks[i] = randomChunk(r, sections, 12, 2);
+    long sink = 0;
+    for (int w = 0; w < 5; w++) {
+      long t0 = System.nanoTime();
+      for (int rep = 0; rep < 4; rep++) for (int[][] c : chunks) { int[][] x = copy(c); sink += old.mask(x, minY, minY, 40, ChunkMaskerRef.Reveal.NONE).changed() ? 1 : 0; }
+      long t1 = System.nanoTime();
+      for (int rep = 0; rep < 4; rep++) for (int[][] c : chunks) { int[][] x = copy(c); sink += neu.mask(x, minY, minY, 40, ChunkMasker.Reveal.NONE).changed() ? 1 : 0; }
+      long t2 = System.nanoTime();
+      long t3 = System.nanoTime();
+      for (int rep = 0; rep < 4; rep++) for (int[][] c : chunks) { int[][] x = copy(c); sink += old.fakeTerrain(x, minY, 0) ? 1 : 0; }
+      long t4 = System.nanoTime();
+      for (int rep = 0; rep < 4; rep++) for (int[][] c : chunks) { int[][] x = copy(c); sink += neu.fakeTerrain(x, minY, 0) ? 1 : 0; }
+      long t5 = System.nanoTime();
+      long f0 = System.nanoTime();
+      for (int rep = 0; rep < 200; rep++) sink += RevealFieldRef.withShell(RevealFieldRef.flood(0, 10, 0, 24, 2500, Integer.MAX_VALUE, (x, y, z) -> open(7, 85, 0, 10, 0, x, y, z)).air(), 2).size();
+      long f1 = System.nanoTime();
+      for (int rep = 0; rep < 200; rep++) sink += RevealField.withShell(RevealField.flood(0, 10, 0, 24, 2500, Integer.MAX_VALUE, (x, y, z) -> open(7, 85, 0, 10, 0, x, y, z)).air(), 2).size();
+      long f2 = System.nanoTime();
+      if (w >= 3) System.out.printf("mask   old %6.2f ms/chunk  new %6.2f ms/chunk%n", (t1 - t0) / 256e6, (t2 - t1) / 256e6);
+      if (w >= 3) System.out.printf("fakeT  old %6.2f ms/chunk  new %6.2f ms/chunk%n", (t4 - t3) / 256e6, (t5 - t4) / 256e6);
+      if (w >= 3) System.out.printf("flood+shell old %6.2f ms  new %6.2f ms (per player update, 2500 nodes)%n", (f1 - f0) / 200e6, (f2 - f1) / 200e6);
+    }
+    if (sink == 42) System.out.println();
+  }
+}
+
+
+
+
+/**
+ * Pure chunk masking: replaces everything in the hidden range of a chunk by camouflage (smart fill) or air.
+ * Sections are int[4096] of global block state ids, index y * 256 + z * 16 + x, null = all air.
+ */
+final class ChunkMaskerRef {
+
+    /** Which blocks stay real. */
+    public interface Reveal {
+        Reveal NONE = (x, y, z) -> false;
+
+        /** @param x,z chunk local, y world */
+        boolean isRevealed(int x, int y, int z);
+    }
+
+    private final BlockClassifier cls;
+    private final FreecamParams params;
+
+    public ChunkMaskerRef(BlockClassifier cls, FreecamParams params) {
+        this.cls = cls;
+        this.params = params;
+    }
+
+    /** Result of {@link #mask}: which sections were fully replaced (for the light) and whether anything changed. */
+    public record Result(boolean changed, boolean[] fullyMasked) {
+    }
+
+    /**
+     * @param hideFrom lowest hidden Y, usually the world min
+     * @param hideTo   highest hidden Y (inclusive), usually ceilingY
+     */
+    public Result mask(int[][] sections, int minY, int hideFrom, int hideTo, Reveal reveal) {
+        boolean[] full = new boolean[sections.length];
+        int top = minY + sections.length * 16 - 1;
+        hideFrom = Math.max(hideFrom, minY);
+        hideTo = Math.min(hideTo, top);
+        if (hideTo < hideFrom) {
+            return new Result(false, full);
+        }
+        int[] topSolid = topSolid(sections, minY);
+        Fill fill = this.params.smartFill() ? this.buildFill(sections, minY, hideTo) : null;
+        boolean changed = false;
+        int airId = this.cls.airId();
+        for (int s = 0; s < sections.length; s++) {
+            int secMin = minY + s * 16;
+            int lo = Math.max(hideFrom, secMin), hi = Math.min(hideTo, secMin + 15);
+            if (hi < lo) continue;
+            int[] sec = sections[s];
+            boolean anyKept = false;
+            for (int y = lo; y <= hi; y++) {
+                int ly = y - secMin;
+                for (int z = 0; z < 16; z++) {
+                    for (int x = 0; x < 16; x++) {
+                        if (y > topSolid[z << 4 | x] || reveal.isRevealed(x, y, z)) {
+                            anyKept = true; // open to the sky or revealed: stays real
+                            continue;
+                        }
+                        int nid = fill != null ? fill.pick(s, x, ly, z, y) : airId;
+                        if (sec == null) {
+                            if (nid == airId) continue;
+                            sec = sections[s] = new int[4096];
+                            Arrays.fill(sec, airId);
+                        }
+                        int idx = ly << 8 | z << 4 | x;
+                        if (sec[idx] != nid) {
+                            sec[idx] = nid;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            full[s] = !anyKept && lo == secMin && hi == secMin + 15;
+        }
+        return new Result(changed, full);
+    }
+
+    /**
+     * Terrain protection: everything above {@code floorY} is replaced by a fake surface: stone up to a single
+     * height for the whole chunk, topped by the most common surface block.
+     */
+    public boolean fakeTerrain(int[][] sections, int minY, int floorY) {
+        int top = minY + sections.length * 16 - 1;
+        if (floorY >= top) return false;
+        int[] topSolid = topSolid(sections, minY);
+        long sum = 0;
+        int n = 0;
+        for (int v : topSolid) {
+            if (v >= minY) { sum += v; n++; }
+        }
+        int fakeTop = n == 0 ? floorY : (int) Math.max(floorY, sum / n);
+        int rock = this.params.fallbackId();
+        int surface = rock;
+        Fill fill = this.params.smartFill() ? this.buildFill(sections, minY, Math.min(top, fakeTop)) : null;
+        // surface block: most common fillable block directly under the roofs
+        java.util.HashMap<Integer, Integer> freq = new java.util.HashMap<>();
+        for (int col = 0; col < 256; col++) {
+            int ty = topSolid[col];
+            if (ty < minY) continue;
+            int s = (ty - minY) >> 4;
+            int[] sec = sections[s];
+            if (sec == null) continue;
+            int id = sec[((ty - minY) & 15) << 8 | col];
+            if (this.cls.isFillable(id)) freq.merge(id, 1, Integer::sum);
+        }
+        int best = 0;
+        for (var e : freq.entrySet()) if (e.getValue() > best) { best = e.getValue(); surface = e.getKey(); }
+        boolean changed = false;
+        int airId = this.cls.airId();
+        for (int s = 0; s < sections.length; s++) {
+            int secMin = minY + s * 16;
+            if (secMin + 15 <= floorY) continue;
+            int[] sec = sections[s];
+            for (int ly = 0; ly < 16; ly++) {
+                int y = secMin + ly;
+                if (y <= floorY) continue;
+                int nid;
+                if (y < fakeTop) nid = fill != null ? -1 : rock;
+                else if (y == fakeTop) nid = surface;
+                else nid = airId;
+                for (int z = 0; z < 16; z++) {
+                    for (int x = 0; x < 16; x++) {
+                        int v = nid == -1 ? fill.pick(s, x, ly, z, y) : nid;
+                        if (sec == null) {
+                            if (v == airId) continue;
+                            sec = sections[s] = new int[4096];
+                            Arrays.fill(sec, airId);
+                        }
+                        int idx = ly << 8 | z << 4 | x;
+                        if (sec[idx] != v) { sec[idx] = v; changed = true; }
+                    }
+                }
+            }
+        }
+        return changed;
+    }
+
+    /** Highest roofing block per column (world Y), minY - 1 if none. Index z * 16 + x. */
+    public int[] topSolid(int[][] sections, int minY) {
+        int[] out = new int[256];
+        for (int col = 0; col < 256; col++) {
+            int x = col & 15, z = col >> 4;
+            int found = minY - 1;
+            find:
+            for (int s = sections.length - 1; s >= 0; s--) {
+                int[] sec = sections[s];
+                if (sec == null) continue;
+                for (int ly = 15; ly >= 0; ly--) {
+                    if (!this.cls.isNonRoof(sec[ly << 8 | z << 4 | x])) {
+                        found = minY + s * 16 + ly;
+                        break find;
+                    }
+                }
+            }
+            out[col] = found;
+        }
+        return out;
+    }
+
+    // ── fill selection ───────────────────────────────────────────────────
+
+    /** Per 4x4x4 cell the most common fillable rock; empty cells grow from their neighbours. */
+    private Fill buildFill(int[][] sections, int minY, int sampleTop) {
+        int sectionCount = sections.length;
+        int cells = sectionCount * 64;
+        int[] cellId = new int[cells];
+        int[] cellCount = new int[cells];
+        Arrays.fill(cellId, -1);
+        java.util.HashMap<Integer, Integer> bandFreq = new java.util.HashMap<>();
+        for (int s = 0; s < sectionCount; s++) {
+            int[] sec = sections[s];
+            if (sec == null) continue;
+            for (int c = 0; c < 64; c++) {
+                int bx = (c & 3) << 2, by = ((c >> 2) & 3) << 2, bz = ((c >> 4) & 3) << 2;
+                java.util.HashMap<Integer, Integer> f = new java.util.HashMap<>();
+                for (int ly = by; ly < by + 4; ly++)
+                    for (int z = bz; z < bz + 4; z++)
+                        for (int x = bx; x < bx + 4; x++) {
+                            int id = sec[ly << 8 | z << 4 | x];
+                            if (this.cls.isFillable(id)) f.merge(id, 1, Integer::sum);
+                        }
+                int bestId = -1, bestN = 0;
+                for (var e : f.entrySet()) {
+                    int n = e.getValue();
+                    if (n > bestN || (n == bestN && e.getKey() < bestId)) { bestN = n; bestId = e.getKey(); }
+                    bandFreq.merge(e.getKey(), n, Integer::sum);
+                }
+                if (bestId >= 0) { cellId[s * 64 + c] = bestId; cellCount[s * 64 + c] = bestN; }
+            }
+        }
+        for (int round = 0; round < 8; round++) {
+            int[] next = cellId.clone();
+            boolean changed = false;
+            for (int i = 0; i < cells; i++) {
+                if (cellId[i] != -1) continue;
+                int s = i >> 6, c = i & 63;
+                int cx = c & 3, cy = ((c >> 2) & 3) + s * 4, cz = (c >> 4) & 3;
+                java.util.HashMap<Integer, Integer> f = new java.util.HashMap<>();
+                for (int dx = -1; dx <= 1; dx++) for (int dy = -1; dy <= 1; dy++) for (int dz = -1; dz <= 1; dz++) {
+                    int nx = cx + dx, ny = cy + dy, nz = cz + dz;
+                    if ((dx | dy | dz) == 0 || nx < 0 || nx > 3 || nz < 0 || nz > 3 || ny < 0 || ny >= sectionCount * 4) continue;
+                    int n = (ny >> 2) * 64 + (nx | (ny & 3) << 2 | nz << 4);
+                    if (cellId[n] != -1) f.merge(cellId[n], Math.max(1, cellCount[n]), Integer::sum);
+                }
+                int bestId = -1, bestN = 0;
+                for (var e : f.entrySet()) {
+                    if (e.getValue() > bestN || (e.getValue() == bestN && e.getKey() < bestId)) { bestN = e.getValue(); bestId = e.getKey(); }
+                }
+                if (bestId != -1) { next[i] = bestId; changed = true; }
+            }
+            cellId = next;
+            if (!changed) break;
+        }
+        int bandBest = this.params.fallbackId(), bn = 0;
+        for (var e : bandFreq.entrySet()) {
+            if (e.getValue() > bn || (e.getValue() == bn && e.getKey() < bandBest)) { bn = e.getValue(); bandBest = e.getKey(); }
+        }
+        return new Fill(cellId, bandBest);
+    }
+
+    private record Fill(int[] cellId, int fallback) {
+        int pick(int section, int x, int ly, int z, int worldY) {
+            int c = (x >> 2) | ((ly >> 2) << 2) | ((z >> 2) << 4);
+            int id = this.cellId[section * 64 + c];
+            return id >= 0 ? id : this.fallback;
+        }
+    }
+}
+
+
+
+/**
+ * Connected-air flood fill used for the reveal (blocks which stay real around a player) and for the
+ * "is there a way up" checks.
+ */
+final class RevealFieldRef {
+
+    @FunctionalInterface
+    public interface Passable {
+        boolean test(int x, int y, int z);
+    }
+
+    /** Result of a flood fill. */
+    public record Flood(Set<Long> air, int maxY, boolean exhausted, boolean reachedTarget) {
+    }
+
+    private RevealFieldRef() {
+    }
+
+    public static long pack(int x, int y, int z) {
+        return ((long) (x & 0x3FFFFFF) << 38) | ((long) (z & 0x3FFFFFF) << 12) | (y & 0xFFF);
+    }
+
+    /**
+     * @param radius    max distance from the start per axis
+     * @param maxNodes  node budget; exceeding it sets {@code exhausted}
+     * @param targetY   stops early with reachedTarget when a block at this Y or higher is reached (Integer.MAX_VALUE = never)
+     */
+    public static Flood flood(int sx, int sy, int sz, int radius, int maxNodes, int targetY, Passable passable) {
+        Set<Long> seen = new HashSet<>();
+        ArrayDeque<int[]> queue = new ArrayDeque<>();
+        seen.add(pack(sx, sy, sz));
+        queue.add(new int[]{sx, sy, sz});
+        int maxY = sy;
+        boolean exhausted = false;
+        boolean reached = sy >= targetY;
+        int[][] dirs = {{1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}};
+        while (!queue.isEmpty() && !reached) {
+            int[] c = queue.poll();
+            for (int[] d : dirs) {
+                int x = c[0] + d[0], y = c[1] + d[1], z = c[2] + d[2];
+                if (Math.abs(x - sx) > radius || Math.abs(z - sz) > radius || Math.abs(y - sy) > radius) continue;
+                long key = pack(x, y, z);
+                if (seen.contains(key) || !passable.test(x, y, z)) continue;
+                if (seen.size() >= maxNodes) {
+                    exhausted = true;
+                    queue.clear();
+                    break;
+                }
+                seen.add(key);
+                queue.add(new int[]{x, y, z});
+                if (y > maxY) maxY = y;
+                if (y >= targetY) {
+                    reached = true;
+                    break;
+                }
+            }
+        }
+        return new Flood(seen, maxY, exhausted, reached);
+    }
+
+    /**
+     * Adds a shell of {@code shell} blocks (steps in the 6 directions) around the air blocks, so walls and the
+     * floor stay real too. Only the newest layer is expanded each round, which keeps it cheap.
+     */
+    public static Set<Long> withShell(Set<Long> air, int shell) {
+        Set<Long> out = new HashSet<>(air);
+        java.util.List<Long> frontier = new java.util.ArrayList<>(air);
+        int[][] dirs = {{1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}};
+        for (int round = 0; round < shell; round++) {
+            java.util.List<Long> next = new java.util.ArrayList<>();
+            for (long key : frontier) {
+                int y = (int) (key << 52 >> 52);
+                int z = (int) (key << 26 >> 38);
+                int x = (int) (key >> 38);
+                for (int[] d : dirs) {
+                    long n = pack(x + d[0], y + d[1], z + d[2]);
+                    if (out.add(n)) next.add(n);
+                }
+            }
+            frontier = next;
+        }
+        return out;
+    }
+}
+
+
+/** Packs per column heights the way the chunk packet does (entries do not span longs). */
+final class HeightmapCodecRef {
+
+    private HeightmapCodecRef() {
+    }
+
+    public static int bitsFor(int worldHeight) {
+        return 32 - Integer.numberOfLeadingZeros(worldHeight); // ceillog2(height + 1)
+    }
+
+    /** @param heights 256 values, index z * 16 + x, 0 = empty column, else (topY - minY + 1) */
+    public static long[] pack(int[] heights, int worldHeight) {
+        int bits = bitsFor(worldHeight);
+        int perLong = 64 / bits;
+        long[] out = new long[(256 + perLong - 1) / perLong];
+        long mask = (1L << bits) - 1;
+        for (int i = 0; i < 256; i++) {
+            int l = i / perLong;
+            int shift = (i % perLong) * bits;
+            out[l] |= ((long) heights[i] & mask) << shift;
+        }
+        return out;
+    }
+
+    public static int[] unpack(long[] data, int worldHeight) {
+        int bits = bitsFor(worldHeight);
+        int perLong = 64 / bits;
+        long mask = (1L << bits) - 1;
+        int[] out = new int[256];
+        for (int i = 0; i < 256; i++) {
+            out[i] = (int) ((data[i / perLong] >>> ((i % perLong) * bits)) & mask);
+        }
+        return out;
+    }
+
+    /** Heights of the first non-air block from the top; sections[i] is int[4096] (y*256+z*16+x) or null. */
+    public static int[] compute(int[][] sections, BlockClassifier cls, boolean motionBlocking) {
+        int[] out = new int[256];
+        for (int col = 0; col < 256; col++) {
+            int x = col & 15, z = col >> 4;
+            find:
+            for (int s = sections.length - 1; s >= 0; s--) {
+                int[] sec = sections[s];
+                if (sec == null) continue;
+                for (int ly = 15; ly >= 0; ly--) {
+                    int id = sec[ly << 8 | z << 4 | x];
+                    if (!cls.isAir(id)) {
+                        out[col] = s * 16 + ly + 1;
+                        break find;
+                    }
+                }
+            }
+        }
+        return out;
+    }
+}

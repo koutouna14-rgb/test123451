@@ -1,0 +1,199 @@
+import de.pianoman911.playerculling.core.freecam.*;
+import java.util.*;
+import java.util.function.IntPredicate;
+
+/**
+ * Tests of the occlusion driven Base Finder reveal (OcclusionReveal) and its bookkeeping (RevealDelta).
+ * Copy to B.java, compile together with core/src/main/java/.../core/freecam/*.java, run: java -cp out B
+ */
+public class B {
+  static int checks = 0;
+  static void check(boolean b, String m) { checks++; if (!b) throw new AssertionError(m); }
+
+  /** Synthetic world: a cell is open unless solid(x,y,z); unknown cells (chunk data missing) are closed. */
+  interface Solid { boolean at(int x, int y, int z); }
+
+  /** Line of sight between cell centers (sampled every 0.25 block), blocked by solid cells. */
+  static boolean los(Solid solid, double ex, double ey, double ez, int x, int y, int z) {
+    double tx = x + 0.5, ty = y + 0.5, tz = z + 0.5;
+    double dx = tx - ex, dy = ty - ey, dz = tz - ez;
+    double len = Math.sqrt(dx * dx + dy * dy + dz * dz);
+    int steps = (int) Math.ceil(len * 4);
+    for (int i = 1; i < steps; i++) {
+      double f = (double) i / steps;
+      int cx = (int) Math.floor(ex + dx * f), cy = (int) Math.floor(ey + dy * f), cz = (int) Math.floor(ez + dz * f);
+      if (cx == x && cy == y && cz == z) break;
+      if (solid.at(cx, cy, cz)) return false;
+    }
+    return true;
+  }
+
+  static class World implements OcclusionReveal.Sight {
+    final Solid solid; final boolean allVisible; final double ex, ey, ez;
+    int visibleCalls;
+    World(Solid s, boolean allVisible, double ex, double ey, double ez) { this.solid = s; this.allVisible = allVisible; this.ex = ex; this.ey = ey; this.ez = ez; }
+    public boolean isOpen(int x, int y, int z) { return !solid.at(x, y, z); }
+    public boolean isVisible(int x, int y, int z) { visibleCalls++; return allVisible || los(solid, ex, ey, ez, x, y, z); }
+  }
+
+  static Set<Long> cellsOf(OcclusionReveal.Result r) { return new HashSet<>(r.cells()); }
+  static long k(int x, int y, int z) { return RevealField.pack(x, y, z); }
+
+  public static void main(String[] a) {
+    // 1. open room, everything visible: all connected open cells in range (the old flood fill result)
+    {
+      Solid room = (x, y, z) -> x < 0 || x > 10 || z < 0 || z > 10 || y < 0 || y > 3;
+      World w = new World(room, true, 5.5, 1.5, 5.5);
+      OcclusionReveal.Result r = OcclusionReveal.visibleCells(5, 1, 5, 0, 24, 5000, 20000, -64, 100, w);
+      check(!r.exhausted(), "room not exhausted");
+      check(r.cells().size() == 11 * 11 * 4, "room cell count " + r.cells().size());
+      check(r.cells().contains(k(5, 1, 5)), "start cell included");
+    }
+
+    // 2. a wall: the cells behind it are not visible, even though they are connected around the wall
+    {
+      // 20x20 room, wall at x=10 from z=0..14 (gap z>=15), viewer at (3,*,3)
+      Solid s = (x, y, z) -> x < 0 || x > 19 || z < 0 || z > 19 || y < 0 || y > 3 || (x == 10 && z <= 14);
+      World vis = new World(s, false, 3.5, 1.5, 3.5);
+      Set<Long> seen = cellsOf(OcclusionReveal.visibleCells(3, 1, 3, 0, 24, 5000, 20000, -64, 100, vis));
+      World all = new World(s, true, 3.5, 1.5, 3.5);
+      Set<Long> connected = cellsOf(OcclusionReveal.visibleCells(3, 1, 3, 0, 24, 5000, 20000, -64, 100, all));
+      check(connected.contains(k(15, 1, 3)), "old flood reaches behind the wall through the gap");
+      check(!seen.contains(k(15, 1, 3)), "line of sight does not see behind the wall");
+      check(seen.contains(k(9, 1, 3)), "cell in front of the wall is seen");
+      check(seen.size() < connected.size() && connected.containsAll(seen), "visible is a strict subset of connected");
+      check(seen.contains(k(10, 1, 16)), "the gap itself is visible (the ray crosses x=10 at z=15.6)");
+      check(!seen.contains(k(15, 1, 17)), "far side beyond the gap is not (the ray crosses the wall at z=11)");
+    }
+
+    // 3. near radius: cells inside are taken without any visibility test, cells outside are tested
+    {
+      Solid room = (x, y, z) -> x < -20 || x > 20 || z < -20 || z > 20 || y < -5 || y > 5;
+      World w = new World(room, true, 0.5, 0.5, 0.5);
+      OcclusionReveal.Result r = OcclusionReveal.visibleCells(0, 0, 0, 3, 6, 100000, 100000, -64, 100, w);
+      int near = 0;
+      for (int x = -3; x <= 3; x++) for (int y = -3; y <= 3; y++) for (int z = -3; z <= 3; z++) if (x * x + y * y + z * z <= 9) near++;
+      check(r.tests() == r.cells().size() - near, "tests only for cells outside the near sphere: " + r.tests() + " vs " + (r.cells().size() - near));
+      check(w.visibleCalls == r.tests(), "test counter matches the calls");
+    }
+
+    // 4. budgets: cell budget and test budget set 'exhausted', result stays a valid subset
+    {
+      Solid room = (x, y, z) -> x < -20 || x > 20 || z < -20 || z > 20 || y < -5 || y > 5;
+      World w = new World(room, true, 0.5, 0.5, 0.5);
+      OcclusionReveal.Result r = OcclusionReveal.visibleCells(0, 0, 0, 0, 24, 50, 100000, -64, 100, w);
+      check(r.exhausted() && r.cells().size() == 50, "cell budget");
+      World w2 = new World(room, true, 0.5, 0.5, 0.5);
+      OcclusionReveal.Result r2 = OcclusionReveal.visibleCells(0, 0, 0, 0, 24, 100000, 30, -64, 100, w2);
+      check(r2.exhausted() && r2.tests() == 30, "test budget");
+    }
+
+    // 5. fail closed: cells of a chunk without data are never revealed and stop the flood
+    {
+      Solid open = (x, y, z) -> y < -5 || y > 5;
+      World w = new World(open, true, 0.5, 0.5, 0.5) {
+        @Override public boolean isOpen(int x, int y, int z) { return x < 8 && super.isOpen(x, y, z); } // x >= 8: unknown
+      };
+      Set<Long> cells = cellsOf(OcclusionReveal.visibleCells(0, 0, 0, 0, 24, 100000, 100000, -64, 100, w));
+      for (long c : cells) check(RevealField.unpackX(c) < 8, "no cell of the unknown area");
+      check(cells.contains(k(7, 0, 0)), "cells before the unknown area are fine");
+    }
+
+    // 6. bounds: Y range and distance
+    {
+      Solid open = (x, y, z) -> false;
+      World w = new World(open, true, 0.5, 0.5, 0.5);
+      Set<Long> cells = cellsOf(OcclusionReveal.visibleCells(0, 0, 0, 0, 4, 100000, 100000, -2, 3, w));
+      for (long c : cells) {
+        int x = RevealField.unpackX(c), y = RevealField.unpackY(c), z = RevealField.unpackZ(c);
+        check(y >= -2 && y <= 3 && Math.abs(x) <= 4 && Math.abs(z) <= 4, "inside bounds");
+      }
+      check(cells.size() == 9 * 9 * 6, "exactly the box " + cells.size());
+      // start above the range: only the start cell (parity with the old flood, which could not leave the range)
+      World w2 = new World(open, true, 0.5, 70.5, 0.5);
+      check(OcclusionReveal.visibleCells(0, 70, 0, 0, 24, 1000, 1000, -64, 40, w2).cells().size() == 1, "start above the hidden range");
+    }
+
+    // 7. property: accepted cells are always a subset of the old flood fill, and equal to it if everything is visible
+    {
+      Random r = new Random(5);
+      for (int round = 0; round < 300; round++) {
+        long seed = r.nextLong();
+        int density = 55 + r.nextInt(35);
+        Solid s = (x, y, z) -> !(x == 0 && y == 0 && z == 0) && Math.floorMod((x * 31L + y * 7L + z * 17L) ^ seed, 100) >= density;
+        int radius = 8 + r.nextInt(10);
+        World all = new World(s, true, 0.5, 0.5, 0.5);
+        OcclusionReveal.Result mine = OcclusionReveal.visibleCells(0, 0, 0, 0, radius, 100000, 1000000, -64, 100, all);
+        RevealField.Flood old = RevealField.flood(0, 0, 0, radius, 100000, Integer.MAX_VALUE, (x, y, z) -> y <= 100 && !s.at(x, y, z));
+        check(cellsOf(mine).equals(new HashSet<>(old.air())), "everything visible == connected air flood");
+        World ray = new World(s, false, 0.5, 0.5, 0.5);
+        Set<Long> subset = cellsOf(OcclusionReveal.visibleCells(0, 0, 0, 0, radius, 100000, 1000000, -64, 100, ray));
+        check(new HashSet<>(old.air()).containsAll(subset), "line of sight result is a subset of the connected air");
+        check(subset.contains(k(0, 0, 0)), "start");
+      }
+    }
+
+    // 8. hysteresis (grace)
+    {
+      RevealDelta d = new RevealDelta();
+      PackedSet prev = new PackedSet();
+      prev.add(k(1, 1, 1)); prev.add(k(2, 2, 2));
+      PackedSet now = new PackedSet();
+      now.add(k(1, 1, 1)); // (2,2,2) went out of sight
+      PackedSet out = d.withGrace(now, prev, 3);
+      check(out.contains(k(2, 2, 2)), "pass 1 of 3: still revealed");
+      PackedSet n2 = new PackedSet(); n2.add(k(1, 1, 1));
+      out = d.withGrace(n2, out, 3);
+      check(out.contains(k(2, 2, 2)), "pass 2 of 3: still revealed");
+      PackedSet n3 = new PackedSet(); n3.add(k(1, 1, 1));
+      out = d.withGrace(n3, out, 3);
+      check(!out.contains(k(2, 2, 2)) && out.contains(k(1, 1, 1)), "pass 3 of 3: masked again");
+      // seen again resets the countdown
+      d = new RevealDelta();
+      PackedSet p = new PackedSet(); p.add(k(5, 5, 5));
+      PackedSet q = new PackedSet();
+      out = d.withGrace(q, p, 3);       // missed 1
+      PackedSet back = new PackedSet(); back.add(k(5, 5, 5));
+      out = d.withGrace(back, out, 3);  // visible: reset
+      PackedSet gone = new PackedSet();
+      out = d.withGrace(gone, out, 3);  // missed 1 again
+      check(out.contains(k(5, 5, 5)), "countdown restarted after being visible");
+      out = d.withGrace(new PackedSet(), out, 3); // missed 2
+      check(out.contains(k(5, 5, 5)), "2 of 3");
+      out = d.withGrace(new PackedSet(), out, 3); // missed 3
+      check(!out.contains(k(5, 5, 5)), "3 of 3 gone");
+      // hideDelay 1 = immediate
+      PackedSet imm = new RevealDelta().withGrace(new PackedSet(), p, 1);
+      check(imm.isEmpty(), "delay 1 hides immediately");
+    }
+
+    // 9. chunk diff between views
+    {
+      UUID w = UUID.randomUUID();
+      PackedSet r1 = new PackedSet(); r1.add(k(5, 10, 5)); r1.add(k(17, 10, 5));
+      PackedSet r2 = new PackedSet(); r2.add(k(5, 10, 5)); r2.add(k(17, 10, 5)); r2.add(k(40, 10, 5));
+      FreecamView v1 = new FreecamView(w, true, 5, 10, 5, 0, r1, FreecamView.NO_TERRAIN);
+      FreecamView v2 = new FreecamView(w, true, 5, 10, 5, 0, r2, FreecamView.NO_TERRAIN);
+      PackedSet ch = RevealDelta.chunksOfChange(v1, v2, 40);
+      check(ch.size() == 1 && ch.contains(RevealDelta.chunkKey(2, 0)), "only the chunk of the new cell");
+      check(RevealDelta.chunksOfChange(v1, v1, 40).isEmpty(), "same view: nothing");
+      FreecamView off = new FreecamView(w, false, 5, 10, 5, 0, Set.of(), FreecamView.NO_TERRAIN);
+      check(RevealDelta.needsFullResend(v1, off) && RevealDelta.needsFullResend(off, v1), "on/off switch resends everything");
+      FreecamView terr = new FreecamView(w, true, 5, 10, 5, 0, r1, 64);
+      check(RevealDelta.needsFullResend(v1, terr), "terrain floor change resends everything");
+      check(!RevealDelta.needsFullResend(v1, v2), "reveal change alone does not");
+      check(RevealDelta.chunksOfChange(off, off, 40).isEmpty(), "inactive: nothing hidden, nothing to send");
+      // the sphere moves across a chunk border while the player is below the ceiling
+      FreecamView m1 = new FreecamView(w, true, 15, 10, 5, 6, new PackedSet(), FreecamView.NO_TERRAIN);
+      FreecamView m2 = new FreecamView(w, true, 16, 10, 5, 6, new PackedSet(), FreecamView.NO_TERRAIN);
+      PackedSet sph = RevealDelta.chunksOfChange(m1, m2, 40);
+      check(sph.contains(RevealDelta.chunkKey(0, 0)) && sph.contains(RevealDelta.chunkKey(1, 0)), "sphere chunks");
+      // far above the ceiling the sphere can't reach the hidden range
+      FreecamView h1 = new FreecamView(w, true, 15, 100, 5, 6, new PackedSet(), FreecamView.NO_TERRAIN);
+      FreecamView h2 = new FreecamView(w, true, 16, 100, 5, 6, new PackedSet(), FreecamView.NO_TERRAIN);
+      check(RevealDelta.chunksOfChange(h1, h2, 40).isEmpty(), "sphere above the ceiling changes nothing");
+    }
+
+    System.out.println("BaseFinder reveal PASS (" + checks + " checks)");
+  }
+}

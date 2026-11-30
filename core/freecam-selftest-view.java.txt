@@ -1,0 +1,132 @@
+import de.pianoman911.playerculling.core.freecam.*;
+import de.pianoman911.playerculling.core.freecam.FreecamView;
+import java.util.*;
+
+/** Differential test of the optimized FreecamView against the original (FreecamViewRef below). */
+public class V {
+  static int checks = 0;
+  static void check(boolean b, String m) { checks++; if (!b) throw new AssertionError(m); }
+  public static void main(String[] a) {
+    Random r = new Random(11);
+    UUID w = UUID.randomUUID();
+    for (int round = 0; round < 400; round++) {
+      int px = r.nextInt(200) - 100, py = r.nextInt(120) - 60, pz = r.nextInt(200) - 100;
+      long seed = r.nextLong();
+      boolean empty = r.nextInt(10) == 0;
+      RevealField.Flood f = RevealField.flood(px, py, pz, 24, empty ? 1 : 2500, Integer.MAX_VALUE, (x, y, z) -> !empty && Math.floorMod((x * 31L + y * 7L + z * 17L) ^ seed, 100) < 78);
+      Set<Long> packed = empty ? Set.of() : RevealField.withShell(f.air(), 2);
+      Set<Long> plain = new HashSet<>(packed);
+      int near = r.nextInt(9);
+      boolean active = r.nextBoolean();
+      int tf = r.nextBoolean() ? FreecamView.NO_TERRAIN : r.nextInt(100);
+      FreecamView nv = new FreecamView(w, active, px, py, pz, near, packed, tf);
+      FreecamView nvPlain = new FreecamView(w, active, px, py, pz, near, plain, tf); // generic Set path
+      FreecamViewRef ov = new FreecamViewRef(w, active, px, py, pz, near, plain, tf);
+      for (int i = 0; i < 4000; i++) {
+        int x = px + r.nextInt(70) - 35, y = py + r.nextInt(70) - 35, z = pz + r.nextInt(70) - 35;
+        boolean exp = ov.isRevealed(x, y, z);
+        check(nv.isRevealed(x, y, z) == exp && nvPlain.isRevealed(x, y, z) == exp, "isRevealed");
+      }
+      for (int cx = (px >> 4) - 4; cx <= (px >> 4) + 4; cx++) for (int cz = (pz >> 4) - 4; cz <= (pz >> 4) + 4; cz++) {
+        boolean exp = ov.touchesChunk(cx, cz);
+        check(nv.touchesChunk(cx, cz) == exp && nvPlain.touchesChunk(cx, cz) == exp, "touchesChunk");
+        for (int sy = -5; sy <= 6; sy++) {
+          boolean e2 = ov.touchesSection(cx, cz, sy);
+          check(nv.touchesSection(cx, cz, sy) == e2 && nvPlain.touchesSection(cx, cz, sy) == e2, "touchesSection");
+        }
+      }
+      // sameReveal: equal, shifted, and differing in one block
+      FreecamView again = new FreecamView(w, active, px, py, pz, near, RevealField.withShell(f.air(), 2), tf);
+      check(empty || nv.sameReveal(again) == ov.sameReveal(new FreecamViewRef(w, active, px, py, pz, near, new HashSet<>(packed), tf)), "sameReveal equal");
+      Set<Long> changed = new HashSet<>(packed); changed.add(RevealField.pack(px + 500, py, pz));
+      Set<Long> changedPacked = new PackedSet(); changedPacked.addAll(changed);
+      check(!nv.sameReveal(new FreecamView(w, active, px, py, pz, near, changedPacked, tf)), "sameReveal differs");
+    }
+    System.out.println("FreecamView equivalence PASS (" + checks + " checks)");
+  }
+}
+
+
+
+
+/** Immutable snapshot of what a player may see. Written by the main thread, read by the network threads. */
+final class FreecamViewRef {
+
+    public static final int NO_TERRAIN = Integer.MIN_VALUE;
+
+    public final UUID worldId;
+    /** Hidden range protection is active. */
+    public final boolean active;
+    public final int px, py, pz;
+    public final int nearRadius;
+    /** Connected air plus shell, packed with {@link RevealField#pack}. */
+    public final Set<Long> reveal;
+    /** Terrain protection: everything above this Y is fake, {@link #NO_TERRAIN} = off. */
+    public final int terrainFloorY;
+
+    public FreecamViewRef(UUID worldId, boolean active, int px, int py, int pz, int nearRadius,
+                       Set<Long> reveal, int terrainFloorY) {
+        this.worldId = worldId;
+        this.active = active;
+        this.px = px;
+        this.py = py;
+        this.pz = pz;
+        this.nearRadius = nearRadius;
+        this.reveal = reveal;
+        this.terrainFloorY = terrainFloorY;
+    }
+
+    public boolean isRevealed(int x, int y, int z) {
+        int dx = x - this.px, dy = y - this.py, dz = z - this.pz;
+        if (dx * dx + dy * dy + dz * dz <= this.nearRadius * this.nearRadius) {
+            return true;
+        }
+        return !this.reveal.isEmpty() && this.reveal.contains(RevealField.pack(x, y, z));
+    }
+
+    private volatile java.util.Map<Long, Long> sectionBits;
+
+    /** True if any block of the 16x16x16 section (section coordinates, y = world Y >> 4) may be revealed. */
+    public boolean touchesSection(int cx, int cz, int secY) {
+        int minX = cx << 4, minY = secY << 4, minZ = cz << 4;
+        int r = this.nearRadius;
+        if (this.px + r >= minX && this.px - r <= minX + 15 && this.py + r >= minY && this.py - r <= minY + 15
+                && this.pz + r >= minZ && this.pz - r <= minZ + 15) {
+            return true;
+        }
+        if (this.reveal.isEmpty()) {
+            return false;
+        }
+        java.util.Map<Long, Long> bits = this.sectionBits;
+        if (bits == null) {
+            bits = new java.util.HashMap<>();
+            for (long key : this.reveal) {
+                int x = (int) (key >> 38), z = (int) (key << 26 >> 38), y = (int) (key << 52 >> 52);
+                long ck = ((long) (x >> 4) << 32) | ((z >> 4) & 0xFFFFFFFFL);
+                bits.merge(ck, 1L << (((y >> 4) + 8) & 63), (a, b) -> a | b);
+            }
+            this.sectionBits = bits;
+        }
+        Long mask = bits.get(((long) cx << 32) | (cz & 0xFFFFFFFFL));
+        return mask != null && (mask & (1L << (((secY) + 8) & 63))) != 0;
+    }
+
+    /** True if any block of this chunk column may be revealed. */
+    public boolean touchesChunk(int cx, int cz) {
+        int minX = cx << 4, minZ = cz << 4, r = this.nearRadius;
+        if (this.px + r >= minX && this.px - r <= minX + 15 && this.pz + r >= minZ && this.pz - r <= minZ + 15) {
+            return true;
+        }
+        if (this.reveal.isEmpty()) {
+            return false;
+        }
+        this.touchesSection(cx, cz, 0); // builds the cache
+        java.util.Map<Long, Long> bits = this.sectionBits;
+        return bits != null && bits.containsKey(((long) cx << 32) | (cz & 0xFFFFFFFFL));
+    }
+
+    public boolean sameReveal(FreecamViewRef other) {
+        return this.active == other.active && this.px == other.px && this.py == other.py && this.pz == other.pz
+                && this.terrainFloorY == other.terrainFloorY && this.reveal.equals(other.reveal);
+    }
+}

@@ -1,0 +1,846 @@
+diff -ruN -x docs -x '*.class' orig/src/core/src/main/java/de/pianoman911/playerculling/core/culling/CullPlayer.java pc/core/src/main/java/de/pianoman911/playerculling/core/culling/CullPlayer.java
+--- orig/src/core/src/main/java/de/pianoman911/playerculling/core/culling/CullPlayer.java	2026-11-28 01:20:04.000000000 +0000
++++ pc/core/src/main/java/de/pianoman911/playerculling/core/culling/CullPlayer.java	2026-11-28 01:39:04.569790151 +0000
+@@ -25,6 +25,7 @@
+ import java.util.Set;
+ import java.util.UUID;
+ import java.util.concurrent.ConcurrentHashMap;
++import java.util.concurrent.ConcurrentLinkedQueue;
+ 
+ public final class CullPlayer {
+ 
+@@ -78,6 +79,12 @@
+     // blocks which were not visible in the last processed cycles, mapped to the amount of cycles in a row
+     private final Map<Long, Integer> pendingHide = new ConcurrentHashMap<>();
+     private volatile boolean blocksDirty = true; // set from other threads, e.g. when a chunk is (re)sent
++    // blocks which were already camouflaged inside a chunk packet (chunk packet camouflage), queued from the main
++    // thread and merged into hiddenBlocks by the cull thread, so the normal pass reveals them once they are visible
++    private final ConcurrentLinkedQueue<PacketHidden> packetHidden = new ConcurrentLinkedQueue<>();
++
++    private record PacketHidden(PlatformWorld world, long chunkKey, long[] blocks) {
++    }
+ 
+     private boolean cullingEnabled = true;
+     private boolean spectating = false;
+@@ -381,6 +388,16 @@
+             this.blockStateKnown = false;
+         }
+ 
++        // blocks the chunk packet already sent as camouflage count as hidden, so they get revealed when visible
++        PacketHidden fromPacket;
++        while ((fromPacket = this.packetHidden.poll()) != null) {
++            if (fromPacket.world() == world) {
++                for (long packed : fromPacket.blocks()) {
++                    this.hiddenBlocks.add(packed);
++                }
++            }
++        }
++
+         PlayerCullingConfig.Blocks config = this.ship.getConfig().getDelegate().culling.blocks;
+         if (!config.enabled || !world.hasCullableBlocks() || this.isCullingBypassed(world)) {
+             this.revealAllBlocks();
+@@ -652,6 +669,7 @@
+     public void forgetBlocksInChunk(int chunkX, int chunkZ) {
+         this.blocksDirty = true; // new chunk data on the client: run a full pass, even if nothing is hidden yet
+         long forgetKey = BlockPosLong.chunkKey(chunkX, chunkZ);
++        this.packetHidden.removeIf(entry -> entry.chunkKey() == forgetKey); // older chunk packet, superseded
+         this.pendingHide.keySet().removeIf(packed ->
+                 BlockPosLong.chunkKeyOfBlock(BlockPosLong.x(packed), BlockPosLong.z(packed)) == forgetKey);
+         if (this.hiddenBlocks.isEmpty()) {
+@@ -663,6 +681,27 @@
+     }
+ 
+     /**
++     * Chunk packet camouflage: the chunk packet which was just sent to this player already contained camouflage
++     * instead of these blocks. Must be called after {@link #forgetBlocksInChunk(int, int)} of the same chunk.
++     * The blocks are treated as hidden from the next cull pass on and get revealed as soon as they are visible.
++     */
++    public void markBlocksHiddenByPacket(PlatformWorld world, int chunkX, int chunkZ, long[] packedPositions) {
++        if (packedPositions.length == 0) {
++            return;
++        }
++        this.packetHidden.add(new PacketHidden(world, BlockPosLong.chunkKey(chunkX, chunkZ), packedPositions));
++        this.blocksDirty = true;
++    }
++
++    /**
++     * @return whether chunk packets for this player in the given world may contain camouflaged blocks, which is
++     * only the case while block culling is active for this player
++     */
++    public boolean allowsChunkCamouflage(PlatformWorld world) {
++        return this.ship.getConfig().getDelegate().culling.blocks.enabled && !this.isCullingBypassed(world);
++    }
++
++    /**
+      * @return the amount of blocks (chests, crafting tables, ...) which are currently hidden from this player
+      */
+     public int getHiddenBlockCount() {
+diff -ruN -x docs -x '*.class' orig/src/platform-common/src/main/java/de/pianoman911/playerculling/platformcommon/config/PlayerCullingConfig.java pc/platform-common/src/main/java/de/pianoman911/playerculling/platformcommon/config/PlayerCullingConfig.java
+--- orig/src/platform-common/src/main/java/de/pianoman911/playerculling/platformcommon/config/PlayerCullingConfig.java	2026-11-28 01:24:35.000000000 +0000
++++ pc/platform-common/src/main/java/de/pianoman911/playerculling/platformcommon/config/PlayerCullingConfig.java	2026-11-28 01:39:04.570147041 +0000
+@@ -112,6 +112,13 @@
+          */
+         public boolean camouflage = true;
+         /**
++         * Also camouflage the configured blocks inside the chunk packet itself, so a client never receives the real
++         * chests/beds/... of a chunk, not even for the first cull cycle. Needs {@link #camouflage}, Paper 1.21.11 and
++         * Paper's own anti-xray turned off. Blocks which are visible are revealed again right after the chunk was
++         * sent. Changes need a server restart.
++         */
++        public boolean chunkPacketCamouflage = false;
++        /**
+          * A visible block is only hidden after it was not visible in this many processed cycles in a row.
+          * Revealing is always immediate. Prevents flickering when a block is on the edge of visibility.
+          * 1 = hide immediately.
+diff -ruN -x docs -x '*.class' orig/src/platform-paper/src/main/java/de/pianoman911/playerculling/platformpaper/block/PaperBlockCulling.java pc/platform-paper/src/main/java/de/pianoman911/playerculling/platformpaper/block/PaperBlockCulling.java
+--- orig/src/platform-paper/src/main/java/de/pianoman911/playerculling/platformpaper/block/PaperBlockCulling.java	2026-11-28 01:24:35.000000000 +0000
++++ pc/platform-paper/src/main/java/de/pianoman911/playerculling/platformpaper/block/PaperBlockCulling.java	2026-11-28 01:39:27.265831981 +0000
+@@ -2,9 +2,11 @@
+ 
+ import de.pianoman911.playerculling.core.culling.CullPlayer;
+ import de.pianoman911.playerculling.platformcommon.util.BlockPosLong;
++import de.pianoman911.playerculling.platformcommon.config.PlayerCullingConfig;
+ import de.pianoman911.playerculling.platformpaper.PlayerCullingPlugin;
+ import de.pianoman911.playerculling.platformpaper.platform.PaperPlatform;
+ import de.pianoman911.playerculling.platformpaper.platform.PaperWorld;
++import de.pianoman911.playerculling.platformpaper.util.ChunkCamouflageHandler;
+ import io.papermc.paper.event.packet.PlayerChunkLoadEvent;
+ import io.papermc.paper.event.packet.PlayerChunkUnloadEvent;
+ import org.bukkit.Bukkit;
+@@ -33,6 +35,7 @@
+ import org.bukkit.event.block.BlockPlaceEvent;
+ import org.bukkit.event.entity.EntityChangeBlockEvent;
+ import org.bukkit.event.entity.EntityExplodeEvent;
++import org.bukkit.event.player.PlayerQuitEvent;
+ import org.bukkit.event.world.ChunkLoadEvent;
+ import org.bukkit.event.world.ChunkUnloadEvent;
+ import org.jspecify.annotations.NullMarked;
+@@ -45,6 +48,8 @@
+ import java.util.List;
+ import java.util.Map;
+ import java.util.Set;
++import java.util.UUID;
++import java.util.concurrent.ConcurrentHashMap;
+ 
+ /**
+  * Block ESP protection: keeps an index of the configured blocks (chests, crafting tables, ...) of every loaded chunk
+@@ -54,13 +59,16 @@
+  * Not supported on Folia, as it relies on the global scheduler and on accessing blocks around the player.
+  */
+ @NullMarked
+-public final class PaperBlockCulling implements Listener {
++public final class PaperBlockCulling implements Listener, ChunkCamouflageHandler {
+ 
+     private final PlayerCullingPlugin plugin;
+     private final PaperPlatform platform;
+     private final Set<Material> targets;
+     private final BlockData air = Material.AIR.createBlockData();
+     private volatile boolean shutdown = false;
++    // chunk packet camouflage: blocks camouflaged in a chunk packet, waiting for the PlayerChunkLoadEvent of it
++    private final Map<UUID, Map<Long, long[]>> packetHidden = new ConcurrentHashMap<>();
++    private boolean chunkCamouflage = false;
+ 
+     public PaperBlockCulling(PlayerCullingPlugin plugin, PaperPlatform platform, List<String> types) {
+         this.plugin = plugin;
+@@ -101,6 +109,23 @@
+             return;
+         }
+         Bukkit.getPluginManager().registerEvents(this, this.plugin);
++        PlayerCullingConfig.Blocks config = this.plugin.getCullShip().getConfig().getDelegate().culling.blocks;
++        if (config.chunkPacketCamouflage) {
++            if (!config.camouflage) {
++                this.plugin.getSLF4JLogger().warn("culling.blocks.chunk-packet-camouflage needs culling.blocks.camouflage, it stays disabled");
++            } else {
++                try {
++                    this.chunkCamouflage = this.platform.getNmsAdapter().enableChunkCamouflage(this.targets, this);
++                } catch (Throwable throwable) {
++                    this.plugin.getSLF4JLogger().error("Failed to enable chunk packet camouflage", throwable);
++                }
++                if (this.chunkCamouflage) {
++                    this.plugin.getSLF4JLogger().info("Chunk packet camouflage enabled");
++                } else {
++                    this.plugin.getSLF4JLogger().warn("Chunk packet camouflage is not available on this server, it stays disabled");
++                }
++            }
++        }
+         for (World world : Bukkit.getWorlds()) {
+             for (Chunk chunk : world.getLoadedChunks()) {
+                 this.scanChunk(chunk);
+@@ -114,6 +139,11 @@
+      */
+     public void shutdown() {
+         this.shutdown = true;
++        if (this.chunkCamouflage) {
++            this.chunkCamouflage = false;
++            this.platform.getNmsAdapter().disableChunkCamouflage();
++        }
++        this.packetHidden.clear();
+         for (CullPlayer cullPlayer : this.plugin.getCullShip().getPlayers()) {
+             cullPlayer.resetHidden();
+         }
+@@ -401,22 +431,70 @@
+         }, 2L);
+     }
+ 
++    // ---------------------------------------------------------------- chunk packet camouflage
++
++    @Override
++    public boolean shouldCamouflage(UUID playerId, World world) {
++        if (this.shutdown) {
++            return false;
++        }
++        CullPlayer cullPlayer = this.plugin.getCullShip().getPlayer(playerId);
++        // no CullPlayer yet (very first chunks of a joining player): send the real chunk, the normal pass hides it
++        return cullPlayer != null && cullPlayer.allowsChunkCamouflage(this.platform.provideWorld(world));
++    }
++
++    @Override
++    public int minHideDistance() {
++        return this.plugin.getCullShip().getConfig().getDelegate().culling.blocks.minHideDistance;
++    }
++
++    @Override
++    public void onChunkCamouflaged(UUID playerId, World world, int chunkX, int chunkZ, long[] packedPositions) {
++        // make sure the blocks are in the index, otherwise they could never be revealed again
++        PaperWorld paperWorld = this.platform.provideWorld(world);
++        for (long packed : packedPositions) {
++            paperWorld.addCullableBlock(BlockPosLong.x(packed), BlockPosLong.y(packed), BlockPosLong.z(packed));
++        }
++        this.packetHidden.computeIfAbsent(playerId, key -> new ConcurrentHashMap<>())
++                .put(BlockPosLong.chunkKey(chunkX, chunkZ), packedPositions);
++    }
++
++    @EventHandler
++    public void onQuit(PlayerQuitEvent event) {
++        this.packetHidden.remove(event.getPlayer().getUniqueId());
++    }
++
+     // ---------------------------------------------------------------- client chunk state
+ 
+     @EventHandler(priority = EventPriority.MONITOR)
+     public void onPlayerChunkLoad(PlayerChunkLoadEvent event) {
+-        CullPlayer cullPlayer = this.plugin.getCullShip().getPlayer(event.getPlayer().getUniqueId());
++        UUID playerId = event.getPlayer().getUniqueId();
++        Chunk chunk = event.getChunk();
++        CullPlayer cullPlayer = this.plugin.getCullShip().getPlayer(playerId);
+         if (cullPlayer != null) {
+-            Chunk chunk = event.getChunk();
+             cullPlayer.forgetBlocksInChunk(chunk.getX(), chunk.getZ());
+         }
++        // after the forget: blocks which the chunk packet already camouflaged count as hidden
++        Map<Long, long[]> perChunk = this.packetHidden.get(playerId);
++        if (perChunk != null) {
++            long[] camouflaged = perChunk.remove(BlockPosLong.chunkKey(chunk.getX(), chunk.getZ()));
++            if (camouflaged != null && cullPlayer != null) {
++                cullPlayer.markBlocksHiddenByPacket(this.platform.provideWorld(chunk.getWorld()),
++                        chunk.getX(), chunk.getZ(), camouflaged);
++            }
++        }
+     }
+ 
+     @EventHandler(priority = EventPriority.MONITOR)
+     public void onPlayerChunkUnload(PlayerChunkUnloadEvent event) {
+-        CullPlayer cullPlayer = this.plugin.getCullShip().getPlayer(event.getPlayer().getUniqueId());
++        UUID playerId = event.getPlayer().getUniqueId();
++        Chunk chunk = event.getChunk();
++        Map<Long, long[]> perChunk = this.packetHidden.get(playerId);
++        if (perChunk != null) {
++            perChunk.remove(BlockPosLong.chunkKey(chunk.getX(), chunk.getZ()));
++        }
++        CullPlayer cullPlayer = this.plugin.getCullShip().getPlayer(playerId);
+         if (cullPlayer != null) {
+-            Chunk chunk = event.getChunk();
+             cullPlayer.forgetBlocksInChunk(chunk.getX(), chunk.getZ());
+         }
+     }
+diff -ruN -x docs -x '*.class' orig/src/platform-paper/src/main/java/de/pianoman911/playerculling/platformpaper/util/ChunkCamouflageHandler.java pc/platform-paper/src/main/java/de/pianoman911/playerculling/platformpaper/util/ChunkCamouflageHandler.java
+--- orig/src/platform-paper/src/main/java/de/pianoman911/playerculling/platformpaper/util/ChunkCamouflageHandler.java	1970-01-01 00:00:00.000000000 +0000
++++ pc/platform-paper/src/main/java/de/pianoman911/playerculling/platformpaper/util/ChunkCamouflageHandler.java	2026-11-28 01:39:27.250796460 +0000
+@@ -0,0 +1,32 @@
++package de.pianoman911.playerculling.platformpaper.util;
++
++import org.bukkit.World;
++import org.jspecify.annotations.NullMarked;
++
++import java.util.UUID;
++
++/**
++ * Callbacks used by the chunk packet camouflage of a version specific {@link PaperNmsAdapter}.
++ * All methods are called on the main thread while a chunk packet is built.
++ */
++@NullMarked
++public interface ChunkCamouflageHandler {
++
++    /**
++     * @return whether the chunk packet for this player may contain camouflaged blocks
++     */
++    boolean shouldCamouflage(UUID playerId, World world);
++
++    /**
++     * @return blocks closer than this (in blocks) to the player are never camouflaged
++     */
++    int minHideDistance();
++
++    /**
++     * Called after the packet for a chunk was built and the given blocks were replaced by camouflage in it.
++     * The same player gets a PlayerChunkLoadEvent for that chunk right after the packet was sent.
++     *
++     * @param packedPositions positions packed with BlockPosLong
++     */
++    void onChunkCamouflaged(UUID playerId, World world, int chunkX, int chunkZ, long[] packedPositions);
++}
+diff -ruN -x docs -x '*.class' orig/src/platform-paper/src/main/java/de/pianoman911/playerculling/platformpaper/util/PaperNmsAdapter.java pc/platform-paper/src/main/java/de/pianoman911/playerculling/platformpaper/util/PaperNmsAdapter.java
+--- orig/src/platform-paper/src/main/java/de/pianoman911/playerculling/platformpaper/util/PaperNmsAdapter.java	2026-11-28 00:23:00.000000000 +0000
++++ pc/platform-paper/src/main/java/de/pianoman911/playerculling/platformpaper/util/PaperNmsAdapter.java	2026-11-28 01:39:27.265337806 +0000
+@@ -8,11 +8,14 @@
+ import de.pianoman911.playerculling.platformpaper.PlayerCullingPlugin;
+ import de.pianoman911.playerculling.platformpaper.platform.PaperPlatform;
+ import de.pianoman911.playerculling.platformpaper.platform.PaperWorld;
++import org.bukkit.Material;
+ import org.bukkit.World;
+ import org.bukkit.entity.Player;
+ import org.jspecify.annotations.NullMarked;
+ import org.jspecify.annotations.Nullable;
+ 
++import java.util.Set;
++
+ @NullMarked
+ public interface PaperNmsAdapter {
+ 
+@@ -56,6 +59,19 @@
+     default void addEntityPairing(PlatformPlayer player, PlatformEntity... targets) {
+     }
+ 
++    /**
++     * Replaces the given block types by camouflage inside the chunk packets sent to players, see
++     * {@code culling.blocks.chunk-packet-camouflage}.
++     *
++     * @return false if this version does not support it, nothing is changed then
++     */
++    default boolean enableChunkCamouflage(Set<Material> targets, ChunkCamouflageHandler handler) {
++        return false;
++    }
++
++    default void disableChunkCamouflage() {
++    }
++
+     @Nullable
+     Vec3d rayTraceBlocks(PaperWorld world, Vec3d start, Vec3d dir, double maxDistance);
+ 
+diff -ruN -x docs -x '*.class' orig/src/platform-paper-nms-12111/src/main/java/de/pianoman911/playerculling/platformpapernms12111/ChunkPacketCamouflage.java pc/platform-paper-nms-12111/src/main/java/de/pianoman911/playerculling/platformpapernms12111/ChunkPacketCamouflage.java
+--- orig/src/platform-paper-nms-12111/src/main/java/de/pianoman911/playerculling/platformpapernms12111/ChunkPacketCamouflage.java	1970-01-01 00:00:00.000000000 +0000
++++ pc/platform-paper-nms-12111/src/main/java/de/pianoman911/playerculling/platformpapernms12111/ChunkPacketCamouflage.java	2026-11-28 01:40:03.014925499 +0000
+@@ -0,0 +1,398 @@
++package de.pianoman911.playerculling.platformpapernms12111;
++
++import de.pianoman911.playerculling.platformcommon.util.BlockPosLong;
++import de.pianoman911.playerculling.platformcommon.util.ReflectionUtil;
++import de.pianoman911.playerculling.platformpaper.util.ChunkCamouflageHandler;
++import io.papermc.paper.antixray.BitStorageReader;
++import io.papermc.paper.antixray.BitStorageWriter;
++import io.papermc.paper.antixray.ChunkPacketInfo;
++import it.unimi.dsi.fastutil.longs.LongArrayList;
++import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
++import net.minecraft.core.BlockPos;
++import net.minecraft.network.protocol.game.ClientboundLevelChunkPacketData;
++import net.minecraft.network.protocol.game.ClientboundLevelChunkWithLightPacket;
++import net.minecraft.server.level.ServerPlayer;
++import net.minecraft.world.level.ChunkPos;
++import net.minecraft.world.level.Level;
++import net.minecraft.world.level.block.Block;
++import net.minecraft.world.level.block.Blocks;
++import net.minecraft.world.level.block.EntityBlock;
++import net.minecraft.world.level.block.FallingBlock;
++import net.minecraft.world.level.block.state.BlockState;
++import net.minecraft.world.level.chunk.GlobalPalette;
++import net.minecraft.world.level.chunk.LevelChunk;
++import net.minecraft.world.level.chunk.LevelChunkSection;
++import net.minecraft.world.level.chunk.Palette;
++import org.bukkit.Bukkit;
++import org.bukkit.Material;
++import org.bukkit.craftbukkit.util.CraftMagicNumbers;
++import org.jspecify.annotations.NullMarked;
++import org.jspecify.annotations.Nullable;
++import org.slf4j.Logger;
++import org.slf4j.LoggerFactory;
++
++import java.lang.invoke.MethodHandle;
++import java.lang.reflect.Field;
++import java.util.IdentityHashMap;
++import java.util.List;
++import java.util.Map;
++import java.util.Set;
++
++/**
++ * Replaces the configured blocks (chests, beds, ...) inside the chunk packet of a player by the most common plain
++ * solid neighbour block, and drops their block entities from the packet. This closes the gap where the real
++ * blocks are on the client for one cull cycle after a chunk was sent.
++ * <p>
++ * It is used by {@link DelegatedChunkPacketBlockController}: {@code shouldModify} and {@code getChunkPacketInfo}
++ * are called for one packet right after each other on the same thread (see PlayerChunkSender#sendChunk), which is
++ * how the player gets from {@code shouldModify} to {@code modifyBlocks}. The packet is built per player, so
++ * changing its buffer in place does not touch the chunk itself or other players' packets.
++ * <p>
++ * Everything not understood (other thread, unknown palette, no suitable neighbour, ...) just leaves the real block
++ * in the packet; the normal block culling pass hides it on the next cycle like before.
++ */
++@NullMarked
++public final class ChunkPacketCamouflage {
++
++    private static final Logger LOGGER = LoggerFactory.getLogger("PlayerCulling");
++    private static final int[][] FACES = {{0, -1, 0}, {0, 1, 0}, {0, 0, -1}, {0, 0, 1}, {1, 0, 0}, {-1, 0, 0}};
++
++    private static final MethodHandle GET_BLOCK_ENTITIES = ReflectionUtil.getGetter(
++            ClientboundLevelChunkPacketData.class, List.class, 0);
++
++    private final ChunkCamouflageHandler handler;
++    private final boolean[] targetStates = new boolean[Block.BLOCK_STATE_REGISTRY.size()];
++    private final ThreadLocal<@Nullable ServerPlayer> pendingPlayer = new ThreadLocal<>();
++
++    // BlockEntityInfo: the first int is packedXZ ((x & 15) << 4 | (z & 15)), the second one is y
++    private @Nullable MethodHandle blockEntityPackedXz;
++    private @Nullable MethodHandle blockEntityY;
++    private boolean warned;
++
++    public ChunkPacketCamouflage(Set<Material> targets, ChunkCamouflageHandler handler) {
++        this.handler = handler;
++        for (Material material : targets) {
++            if (!material.isBlock()) {
++                continue;
++            }
++            Block block = CraftMagicNumbers.getBlock(material);
++            for (BlockState state : block.getStateDefinition().getPossibleStates()) {
++                this.targetStates[Block.BLOCK_STATE_REGISTRY.getId(state)] = true;
++            }
++        }
++        this.resolveBlockEntityAccessors(); // fail now, not while sending chunks
++    }
++
++    private void resolveBlockEntityAccessors() {
++        Class<?> infoClass = null;
++        for (Class<?> inner : ClientboundLevelChunkPacketData.class.getDeclaredClasses()) {
++            if (inner.getSimpleName().equals("BlockEntityInfo")) {
++                infoClass = inner;
++                break;
++            }
++        }
++        if (infoClass == null) {
++            throw new IllegalStateException("Can't find BlockEntityInfo");
++        }
++        int found = 0;
++        for (Field field : infoClass.getDeclaredFields()) {
++            if (field.getType() != int.class || java.lang.reflect.Modifier.isStatic(field.getModifiers())) {
++                continue;
++            }
++            if (found == 0) {
++                this.blockEntityPackedXz = ReflectionUtil.getGetter(field);
++            } else if (found == 1) {
++                this.blockEntityY = ReflectionUtil.getGetter(field);
++            }
++            found++;
++        }
++        if (found != 2) {
++            throw new IllegalStateException("Unexpected BlockEntityInfo layout (" + found + " int fields)");
++        }
++    }
++
++    // ---------------------------------------------------------------- hooks
++
++    /**
++     * @return whether this packet should be camouflaged, remembers the player for {@link #createInfo}
++     */
++    public boolean prepare(ServerPlayer player, LevelChunk chunk) {
++        this.pendingPlayer.remove();
++        if (!Bukkit.isPrimaryThread()) {
++            return false; // the chunk sections must not change while they are read
++        }
++        if (!this.handler.shouldCamouflage(player.getUUID(), chunk.getLevel().getWorld())) {
++            return false;
++        }
++        for (LevelChunkSection section : chunk.getSections()) {
++            if (!section.hasOnlyAir() && section.maybeHas(this::isTarget)) {
++                this.pendingPlayer.set(player);
++                return true;
++            }
++        }
++        return false;
++    }
++
++    public @Nullable ChunkPacketInfo<BlockState> createInfo(ClientboundLevelChunkWithLightPacket packet, LevelChunk chunk) {
++        ServerPlayer player = this.pendingPlayer.get();
++        this.pendingPlayer.remove();
++        if (player == null) {
++            return null;
++        }
++        return new Info(packet, chunk, player);
++    }
++
++    public void apply(ClientboundLevelChunkWithLightPacket packet, Info info) {
++        try {
++            if (Bukkit.isPrimaryThread()) {
++                this.camouflage(packet, info);
++            }
++        } catch (Throwable throwable) {
++            // the packet is only valid for sending when it is marked ready, so always get there
++            if (!this.warned) {
++                this.warned = true;
++                LOGGER.error("Chunk packet camouflage failed, sending the real chunk", throwable);
++            }
++        } finally {
++            packet.setReady(true);
++        }
++    }
++
++    // ---------------------------------------------------------------- implementation
++
++    private boolean isTarget(BlockState state) {
++        return this.targetStates[Block.BLOCK_STATE_REGISTRY.getId(state)];
++    }
++
++    /**
++     * A plain solid block which looks the same from every side and can't be interacted with.
++     */
++    private boolean isCamouflageBlock(BlockState state) {
++        Block block = state.getBlock();
++        return state.canOcclude()
++                && !(block instanceof EntityBlock)
++                && !(block instanceof FallingBlock)
++                && block != Blocks.BEDROCK
++                && !this.isTarget(state);
++    }
++
++    @SuppressWarnings("unchecked")
++    private void camouflage(ClientboundLevelChunkWithLightPacket packet, Info info) throws Throwable {
++        LevelChunk chunk = info.getChunk();
++        Level level = chunk.getLevel();
++        ServerPlayer player = info.player;
++        byte[] buffer = info.getBuffer();
++        if (buffer == null) {
++            return;
++        }
++
++        ChunkPos chunkPos = chunk.getPos();
++        int baseX = chunkPos.getMinBlockX();
++        int baseZ = chunkPos.getMinBlockZ();
++        int minSectionY = chunk.getMinSectionY();
++        double minHide = this.handler.minHideDistance();
++        double minHideSq = minHide * minHide;
++        double px = player.getX();
++        double py = player.getEyeY();
++        double pz = player.getZ();
++
++        LevelChunkSection[] sections = chunk.getSections();
++        BitStorageReader reader = new BitStorageReader();
++        BitStorageWriter writer = new BitStorageWriter();
++        reader.setBuffer(buffer);
++        writer.setBuffer(buffer);
++        LongArrayList hidden = new LongArrayList();
++        BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
++        BlockState[] candidates = new BlockState[6];
++        int[] counts = new int[6];
++
++        for (int sectionIndex = 0; sectionIndex < sections.length; sectionIndex++) {
++            LevelChunkSection section = sections[sectionIndex];
++            if (!info.isWritten(sectionIndex) // single value palette, nothing to rewrite
++                    || section.hasOnlyAir()
++                    || !section.maybeHas(this::isTarget)) {
++                continue;
++            }
++            Palette<BlockState> palette = info.getPalette(sectionIndex);
++            boolean global = palette instanceof GlobalPalette;
++            int paletteSize = global ? 0 : palette.getSize();
++
++            // which palette ids are targets, and which palette id a camouflage state has (-1 = not in palette)
++            boolean[] targetIds = null;
++            if (!global) {
++                targetIds = new boolean[paletteSize];
++                boolean any = false;
++                for (int id = 0; id < paletteSize; id++) {
++                    BlockState value = palette.valueFor(id);
++                    if (value != null && this.isTarget(value)) {
++                        targetIds[id] = true;
++                        any = true;
++                    }
++                }
++                if (!any) {
++                    continue;
++                }
++            }
++            Map<BlockState, Integer> idCache = new IdentityHashMap<>();
++            Integer fallbackId = null; // a camouflage state from the palette itself, for blocks without a neighbour
++
++            int bits = info.getBits(sectionIndex);
++            int index = info.getIndex(sectionIndex);
++            reader.setBits(bits);
++            reader.setIndex(index);
++            writer.setBits(bits);
++            writer.setIndex(index);
++
++            int sectionMinY = (sectionIndex + minSectionY) << 4;
++            for (int i = 0; i < 4096; i++) {
++                int id = reader.read();
++                boolean isTarget = global ? this.targetStates[id] : (id < paletteSize && targetIds[id]);
++                if (!isTarget) {
++                    writer.skip();
++                    continue;
++                }
++                int x = i & 15;
++                int z = (i >> 4) & 15;
++                int y = i >> 8;
++                int blockX = baseX + x;
++                int blockY = sectionMinY + y;
++                int blockZ = baseZ + z;
++
++                double dx = blockX + 0.5d - px;
++                double dy = blockY + 0.5d - py;
++                double dz = blockZ + 0.5d - pz;
++                if (dx * dx + dy * dy + dz * dz < minHideSq) {
++                    writer.skip(); // too close, never hidden
++                    continue;
++                }
++
++                // most common plain solid neighbour (ties: the first of down, up, north, south, east, west)
++                int found = 0;
++                for (int[] face : FACES) {
++                    int nx = blockX + face[0];
++                    int ny = blockY + face[1];
++                    int nz = blockZ + face[2];
++                    LevelChunk neighbourChunk = (nx >> 4) == chunkPos.x && (nz >> 4) == chunkPos.z
++                            ? chunk : level.getChunkIfLoaded(nx >> 4, nz >> 4);
++                    if (neighbourChunk == null || ny < level.getMinY() || ny >= level.getMaxY()) {
++                        continue;
++                    }
++                    BlockState neighbour = neighbourChunk.getBlockState(pos.set(nx, ny, nz));
++                    if (!this.isCamouflageBlock(neighbour)) {
++                        continue;
++                    }
++                    int slot = -1;
++                    for (int c = 0; c < found; c++) {
++                        if (candidates[c] == neighbour) {
++                            slot = c;
++                            break;
++                        }
++                    }
++                    if (slot == -1) {
++                        slot = found++;
++                        candidates[slot] = neighbour;
++                        counts[slot] = 0;
++                    }
++                    counts[slot]++;
++                }
++
++                // best candidate which exists in this section's palette (never add entries to the live palette)
++                int newId = -1;
++                while (found > 0 && newId == -1) {
++                    int best = 0;
++                    for (int c = 1; c < found; c++) {
++                        if (counts[c] > counts[best]) {
++                            best = c;
++                        }
++                    }
++                    newId = this.idOf(palette, global, paletteSize, idCache, candidates[best]);
++                    candidates[best] = candidates[found - 1];
++                    counts[best] = counts[found - 1];
++                    found--;
++                }
++                if (newId == -1 && !global) {
++                    if (fallbackId == null) {
++                        fallbackId = -1;
++                        for (int p = 0; p < paletteSize; p++) {
++                            BlockState value = palette.valueFor(p);
++                            if (value != null && this.isCamouflageBlock(value)) {
++                                fallbackId = p;
++                                break;
++                            }
++                        }
++                    }
++                    newId = fallbackId;
++                }
++                if (newId == -1) {
++                    writer.skip(); // nothing suitable, the real block stays
++                    continue;
++                }
++                writer.write(newId);
++                hidden.add(BlockPosLong.pack(blockX, blockY, blockZ));
++            }
++            writer.flush();
++        }
++
++        if (hidden.isEmpty()) {
++            return;
++        }
++
++        // drop the block entities of the replaced blocks, the client would learn their positions from them
++        LongOpenHashSet removed = new LongOpenHashSet(hidden.size());
++        for (long packed : hidden) {
++            int packedXz = ((BlockPosLong.x(packed) & 15) << 4) | (BlockPosLong.z(packed) & 15);
++            removed.add(((long) packedXz << 32) | (BlockPosLong.y(packed) & 0xFFFFFFFFL));
++        }
++        List<Object> blockEntities = (List<Object>) (List<?>) GET_BLOCK_ENTITIES.invoke(packet.getChunkData());
++        MethodHandle packedXzGetter = this.blockEntityPackedXz;
++        MethodHandle yGetter = this.blockEntityY;
++        blockEntities.removeIf(entry -> {
++            try {
++                int packedXz = (int) packedXzGetter.invoke(entry);
++                int y = (int) yGetter.invoke(entry);
++                return removed.contains(((long) packedXz << 32) | (y & 0xFFFFFFFFL));
++            } catch (Throwable throwable) {
++                throw new IllegalStateException(throwable);
++            }
++        });
++
++        this.handler.onChunkCamouflaged(player.getUUID(), level.getWorld(),
++                chunkPos.x, chunkPos.z, hidden.toLongArray());
++    }
++
++    /**
++     * @return the id of the state in the packet's palette, or -1 if the palette doesn't contain it
++     */
++    private int idOf(Palette<BlockState> palette, boolean global, int paletteSize,
++                     Map<BlockState, Integer> cache, BlockState state) {
++        if (global) {
++            return Block.BLOCK_STATE_REGISTRY.getId(state); // the global palette contains every state
++        }
++        Integer cached = cache.get(state);
++        if (cached != null) {
++            return cached;
++        }
++        int result = -1;
++        for (int id = 0; id < paletteSize; id++) {
++            if (palette.valueFor(id) == state) {
++                result = id;
++                break;
++            }
++        }
++        cache.put(state, result);
++        return result;
++    }
++
++    /**
++     * Carries the player from {@code getChunkPacketInfo} to {@code modifyBlocks}.
++     */
++    public static final class Info extends ChunkPacketInfo<BlockState> {
++
++        private final ServerPlayer player;
++
++        private Info(ClientboundLevelChunkWithLightPacket packet, LevelChunk chunk, ServerPlayer player) {
++            super(packet, chunk);
++            this.player = player;
++        }
++    }
++}
+diff -ruN -x docs -x '*.class' orig/src/platform-paper-nms-12111/src/main/java/de/pianoman911/playerculling/platformpapernms12111/DelegatedChunkPacketBlockController.java pc/platform-paper-nms-12111/src/main/java/de/pianoman911/playerculling/platformpapernms12111/DelegatedChunkPacketBlockController.java
+--- orig/src/platform-paper-nms-12111/src/main/java/de/pianoman911/playerculling/platformpapernms12111/DelegatedChunkPacketBlockController.java	2026-09-29 11:46:10.000000000 +0000
++++ pc/platform-paper-nms-12111/src/main/java/de/pianoman911/playerculling/platformpapernms12111/DelegatedChunkPacketBlockController.java	2026-11-28 01:40:30.304651439 +0000
+@@ -16,6 +16,8 @@
+ import net.minecraft.world.level.block.state.BlockState;
+ import net.minecraft.world.level.chunk.LevelChunk;
+ 
++import org.jspecify.annotations.Nullable;
++
+ import java.lang.invoke.MethodHandle;
+ 
+ // Used for listening to all block changes
+@@ -24,6 +26,9 @@
+     private static final MethodHandle GET_CHUNK_PACKET_BLOCK_CONTROLLER = ReflectionUtil.getGetter(Level.class, ChunkPacketBlockController.class, 0);
+     private static final MethodHandle SET_CHUNK_PACKET_BLOCK_CONTROLLER = ReflectionUtil.getSetter(Level.class, ChunkPacketBlockController.class, 0);
+ 
++    // chunk packet camouflage, null while it is disabled (then nothing but the delegate runs for chunk packets)
++    private static volatile @Nullable ChunkPacketCamouflage camouflage;
++
+     private final ChunkPacketBlockController delegate;
+     private final BlockChangeListener listener;
+ 
+@@ -32,6 +37,10 @@
+         this.listener = listener;
+     }
+ 
++    public static void setCamouflage(@Nullable ChunkPacketCamouflage camouflage) {
++        DelegatedChunkPacketBlockController.camouflage = camouflage;
++    }
++
+     @SuppressWarnings("UnstableApiUsage")
+     public static void inject(ServerLevel level, BlockChangeListener listener) {
+         try {
+@@ -61,16 +70,34 @@
+ 
+     @Override
+     public final boolean shouldModify(ServerPlayer player, LevelChunk chunk) {
+-        return this.delegate.shouldModify(player, chunk);
++        if (this.delegate.shouldModify(player, chunk)) {
++            return true; // Paper's anti-xray wants this chunk, it is not combined with the camouflage
++        }
++        ChunkPacketCamouflage camouflage = DelegatedChunkPacketBlockController.camouflage;
++        return camouflage != null && camouflage.prepare(player, chunk);
+     }
+ 
+     @Override
+     public final ChunkPacketInfo<BlockState> getChunkPacketInfo(ClientboundLevelChunkWithLightPacket chunkPacket, LevelChunk chunk) {
+-        return this.delegate.getChunkPacketInfo(chunkPacket, chunk);
++        ChunkPacketInfo<BlockState> info = this.delegate.getChunkPacketInfo(chunkPacket, chunk);
++        if (info != null) {
++            return info;
++        }
++        ChunkPacketCamouflage camouflage = DelegatedChunkPacketBlockController.camouflage;
++        return camouflage != null ? camouflage.createInfo(chunkPacket, chunk) : null;
+     }
+ 
+     @Override
+     public final void modifyBlocks(ClientboundLevelChunkWithLightPacket chunkPacket, ChunkPacketInfo<BlockState> chunkPacketInfo) {
++        if (chunkPacketInfo instanceof ChunkPacketCamouflage.Info info) {
++            ChunkPacketCamouflage camouflage = DelegatedChunkPacketBlockController.camouflage;
++            if (camouflage != null) {
++                camouflage.apply(chunkPacket, info); // always marks the packet as ready
++            } else {
++                chunkPacket.setReady(true); // disabled in between, send the chunk as it is
++            }
++            return;
++        }
+         this.delegate.modifyBlocks(chunkPacket, chunkPacketInfo);
+     }
+ 
+diff -ruN -x docs -x '*.class' orig/src/platform-paper-nms-12111/src/main/java/de/pianoman911/playerculling/platformpapernms12111/PaperNmsAdapterImpl.java pc/platform-paper-nms-12111/src/main/java/de/pianoman911/playerculling/platformpapernms12111/PaperNmsAdapterImpl.java
+--- orig/src/platform-paper-nms-12111/src/main/java/de/pianoman911/playerculling/platformpapernms12111/PaperNmsAdapterImpl.java	2026-11-28 00:23:00.000000000 +0000
++++ pc/platform-paper-nms-12111/src/main/java/de/pianoman911/playerculling/platformpapernms12111/PaperNmsAdapterImpl.java	2026-11-28 01:40:30.305111284 +0000
+@@ -13,6 +13,7 @@
+ import de.pianoman911.playerculling.platformpaper.platform.PaperPlatform;
+ import de.pianoman911.playerculling.platformpaper.platform.PaperPlayer;
+ import de.pianoman911.playerculling.platformpaper.platform.PaperWorld;
++import de.pianoman911.playerculling.platformpaper.util.ChunkCamouflageHandler;
+ import de.pianoman911.playerculling.platformpaper.util.PaperNmsAdapter;
+ import io.papermc.paper.event.player.PlayerTrackEntityEvent;
+ import io.papermc.paper.network.ChannelInitializeListenerHolder;
+@@ -39,6 +40,7 @@
+ import net.minecraft.world.phys.Vec3;
+ import net.minecraft.world.phys.shapes.CollisionContext;
+ import net.minecraft.world.scores.PlayerTeam;
++import org.bukkit.Material;
+ import org.bukkit.NamespacedKey;
+ import org.bukkit.World;
+ import org.bukkit.craftbukkit.CraftWorld;
+@@ -53,6 +55,7 @@
+ import java.util.IdentityHashMap;
+ import java.util.List;
+ import java.util.Map;
++import java.util.Set;
+ 
+ @NullMarked
+ public class PaperNmsAdapterImpl implements PaperNmsAdapter {
+@@ -102,6 +105,17 @@
+     }
+ 
+     @Override
++    public boolean enableChunkCamouflage(Set<Material> targets, ChunkCamouflageHandler handler) {
++        DelegatedChunkPacketBlockController.setCamouflage(new ChunkPacketCamouflage(targets, handler));
++        return true;
++    }
++
++    @Override
++    public void disableChunkCamouflage() {
++        DelegatedChunkPacketBlockController.setCamouflage(null);
++    }
++
++    @Override
+     public void injectWorld(PaperPlatform platform, World world) {
+         ServerLevel level = ((CraftWorld) world).getHandle();
+         DelegatedChunkPacketBlockController.inject(level, this::onBlockChange);

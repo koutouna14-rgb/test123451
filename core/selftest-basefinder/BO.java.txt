@@ -1,0 +1,108 @@
+import de.pianoman911.playerculling.core.freecam.*;
+import de.pianoman911.playerculling.core.occlusion.OcclusionCullingInstance;
+import de.pianoman911.playerculling.platformcommon.cache.DataProvider;
+import de.pianoman911.playerculling.platformcommon.platform.world.PlatformWorld;
+import de.pianoman911.playerculling.platformcommon.vector.Vec3d;
+import java.util.*;
+
+/** Verifies OcclusionReveal against the REAL occlusion raycaster, with the same Sight logic as BaseFinderCuller.PassSight. */
+public class BO {
+  interface Solid { boolean at(int x, int y, int z); }
+
+  static class Provider implements DataProvider {
+    final Solid solid;
+    Provider(Solid s) { solid = s; }
+    public void world(PlatformWorld w) {}
+    public boolean isOpaqueFullCube(int x, int y, int z) { return solid.at(Math.floorDiv(x, 2), Math.floorDiv(y, 2), Math.floorDiv(z, 2)); }
+    public int getPlayerViewDistance() { return 128; }
+    public boolean isChunkComputed(int bx, int bz) { return true; }
+  }
+
+  static class Sight implements OcclusionReveal.Sight {
+    final Provider p; final OcclusionCullingInstance occ; final Vec3d eye = new Vec3d(0,0,0), back = new Vec3d(0,0,0);
+    final boolean third;
+    Sight(Provider p, double ex, double ey, double ez, boolean third, double bx, double by, double bz) {
+      this.p = p; this.occ = new OcclusionCullingInstance(p); this.third = third;
+      eye.set(ex, ey, ez).mul(2); back.set(bx, by, bz).mul(2);
+    }
+    public boolean isOpen(int x, int y, int z) {
+      for (int i = 0; i < 2; i++) for (int j = 0; j < 2; j++) for (int k = 0; k < 2; k++)
+        if (!p.isOpaqueFullCube((x << 1) + i, (y << 1) + j, (z << 1) + k)) return true;
+      return false;
+    }
+    public boolean isVisible(int x, int y, int z) {
+      double mx = x * 2d, my = y * 2d, mz = z * 2d, e = 2d - 0.1d;
+      if (occ.isAABBVisible(mx, my, mz, mx + e, my + e, mz + e, eye)) return true;
+      return third && occ.isAABBVisible(mx, my, mz, mx + e, my + e, mz + e, back);
+    }
+  }
+
+  static long k(int x, int y, int z) { return RevealField.pack(x, y, z); }
+  static void check(boolean b, String m) { if (!b) throw new AssertionError(m); System.out.println("ok  " + m); }
+
+  public static void main(String[] a) {
+    // A: L shaped corridor (2 high). east 0..12 along x at z=0, then north (z) from x=12 for 10 blocks.
+    Solid L = (x, y, z) -> {
+      boolean corridorX = z == 0 && x >= 0 && x <= 12 && y >= 0 && y <= 1;
+      boolean corridorZ = x == 12 && z >= 0 && z <= 10 && y >= 0 && y <= 1;
+      return !(corridorX || corridorZ);
+    };
+    Provider pl = new Provider(L);
+    Sight s = new Sight(pl, 0.5, 1.5, 0.5, false, 0, 0, 0);
+    Set<Long> seen = new HashSet<>(OcclusionReveal.visibleCells(0, 0, 0, 0, 24, 5000, 20000, -64, 100, s).cells());
+    Set<Long> flood = new HashSet<>(RevealField.flood(0, 0, 0, 24, 5000, Integer.MAX_VALUE, (x, y, z) -> !L.at(x, y, z)).air());
+    check(flood.contains(k(12, 0, 10)), "old flood fill reaches the end of the L corridor (" + flood.size() + " cells)");
+    check(seen.contains(k(12, 0, 0)), "real raycaster: the straight part to the corner is visible");
+    check(!seen.contains(k(12, 0, 10)), "real raycaster: the far end around the corner is NOT revealed (" + seen.size() + " cells)");
+    check(flood.containsAll(seen), "visible cells are a subset of the connected air");
+
+    // B: a sealed cave behind a stone wall is never revealed, a 1x1 window shows what is behind it
+    Solid W = (x, y, z) -> {
+      boolean room = x >= 0 && x <= 8 && z >= 0 && z <= 8 && y >= 0 && y <= 3;
+      boolean cave = x >= 10 && x <= 20 && z >= 0 && z <= 8 && y >= 0 && y <= 3;
+      boolean window = x == 9 && z == 4 && y == 1;
+      return !(room || cave || window);
+    };
+    Provider pw = new Provider(W);
+    Sight sw = new Sight(pw, 4.5, 1.5, 4.5, false, 0, 0, 0);
+    Set<Long> w1 = new HashSet<>(OcclusionReveal.visibleCells(4, 0, 4, 0, 24, 5000, 20000, -64, 100, sw).cells());
+    check(w1.contains(k(2, 0, 2)), "room cells visible");
+    check(w1.contains(k(9, 1, 4)), "the window cell is visible");
+    check(w1.contains(k(14, 1, 4)), "cave cell straight behind the window is visible through it");
+    check(!w1.contains(k(14, 3, 8)) && !w1.contains(k(11, 0, 8)), "cave corners that are not in the window's view stay masked (" + w1.size() + " cells)");
+    // without the window nothing of the cave is revealed
+    Solid W2 = (x, y, z) -> W.at(x, y, z) || (x == 9 && z == 4 && y == 1);
+    Provider pw2 = new Provider(W2);
+    Set<Long> w2 = new HashSet<>(OcclusionReveal.visibleCells(4, 0, 4, 0, 24, 5000, 20000, -64, 100, new Sight(pw2, 4.5, 1.5, 4.5, false, 0, 0, 0)).cells());
+    boolean leak = false; for (long c : w2) if (RevealField.unpackX(c) >= 9) leak = true;
+    check(!leak, "sealed cave behind a wall: nothing revealed");
+
+    // C: cost of a pass in a big pillar cavern (budget 2500 cells), real raycasts, warmed up
+    Solid cav = (x, y, z) -> {
+      if (x < -30 || x > 30 || z < -30 || z > 30 || y < 0 || y > 14) return true;
+      return (Math.floorMod(x, 7) == 3 && Math.floorMod(z, 7) == 3) && y < 14; // pillars
+    };
+    Provider pc = new Provider(cav);
+    long total = 0; int runs = 300; int cells = 0, tests = 0;
+    for (int i = 0; i < runs + 100; i++) {
+      Sight sc = new Sight(pc, 0.5, 2.5, 0.5, true, 0.5, 3.5, -3.5);
+      long t0 = System.nanoTime();
+      OcclusionReveal.Result r = OcclusionReveal.visibleCells(0, 2, 0, 6, 24, 2500, 10000, -64, 100, sc);
+      Set<Long> shell = RevealField.withShell(r.cells(), 2);
+      long dt = System.nanoTime() - t0;
+      if (i >= 100) total += dt;
+      cells = r.cells().size(); tests = r.tests();
+      if (i == 0) System.out.println("    first pass: cells=" + cells + " tests=" + tests + " exhausted=" + r.exhausted() + " reveal blocks=" + shell.size());
+    }
+    System.out.printf("    big cavern pass (budget 2500 cells, 3 cameras): %.2f ms avg, cells=%d, tests=%d%n", total / 1e6 / runs, cells, tests);
+
+    // D: same cavern with the OLD flood fill (no raycasts) for comparison
+    long t0 = System.nanoTime();
+    for (int i = 0; i < runs; i++) {
+      RevealField.Flood f = RevealField.flood(0, 2, 0, 24, 2500, Integer.MAX_VALUE, (x, y, z) -> y <= 54 && !cav.at(x, y, z));
+      RevealField.withShell(f.air(), 2);
+    }
+    System.out.printf("    old connected-air flood, same cavern: %.2f ms avg%n", (System.nanoTime() - t0) / 1e6 / runs);
+    System.out.println("BO PASS");
+  }
+}

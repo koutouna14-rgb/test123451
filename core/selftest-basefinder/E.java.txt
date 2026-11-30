@@ -1,0 +1,270 @@
+package de.pianoman911.playerculling.core.culling;
+import de.pianoman911.playerculling.core.freecam.*;
+import de.pianoman911.playerculling.core.occlusion.OcclusionCullingInstance;
+import de.pianoman911.playerculling.platformcommon.cache.DataProvider;
+import de.pianoman911.playerculling.platformcommon.config.PlayerCullingConfig;
+import de.pianoman911.playerculling.platformcommon.platform.entity.PlatformPlayer;
+import de.pianoman911.playerculling.platformcommon.platform.world.PlatformWorld;
+import de.pianoman911.playerculling.platformcommon.vector.Vec3d;
+import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
+
+public class E {
+  interface Solid { boolean at(int x, int y, int z); }
+  static void check(boolean b, String m) { if (!b) throw new AssertionError(m); System.out.println("ok  " + m); }
+
+  static class World extends PlatformWorld {
+    final UUID id = UUID.randomUUID(); final String name; volatile int version = 1; boolean overworld;
+    World(String n) { name = n; }
+    World(String n, boolean overworld) { name = n; this.overworld = overworld; }
+    public boolean isOverworld() { return overworld; }
+    public String getName() { return name; } public UUID getWorldId() { return id; } public int getBlockCullVersion() { return version; }
+    public int getMinY() { return -64; } public int getMaxY() { return 320; }
+  }
+  static class Prov implements DataProvider {
+    final Solid s; volatile boolean ready = true; final Set<Long> missing = ConcurrentHashMap.newKeySet();
+    Prov(Solid s) { this.s = s; }
+    public void world(PlatformWorld w) {}
+    volatile Runnable hook; // runs once, inside the first voxel lookup of the next pass (= while a pass is running)
+    public boolean isOpaqueFullCube(int x, int y, int z) { Runnable h = hook; if (h != null) { hook = null; h.run(); } return s.at(Math.floorDiv(x,2), Math.floorDiv(y,2), Math.floorDiv(z,2)); }
+    public int getPlayerViewDistance() { return 128; }
+    public boolean isChunkComputed(int bx, int bz) { return ready && !missing.contains(((long) (bx >> 4) << 32) | ((bz >> 4) & 0xFFFFFFFFL)); }
+  }
+  static class P implements PlatformPlayer {
+    World world; double x, y, z, yaw, pitch; List<String> log = new ArrayList<>();
+    public PlatformWorld getWorld() { return world; }
+    public Vec3d getPosition() { return new Vec3d(x, y, z); }
+    public Vec3d getEyePosition() { return new Vec3d(x, y + 1.62, z); }
+    public Vec3d getDirection() { return new Vec3d(0, 0, 1); }
+    public double getYaw() { return yaw; } public double getPitch() { return pitch; }
+    public void resendBaseFinderChunks(PlatformWorld w, long[] k) { log.add("chunks:" + k.length); }
+    public void resendBaseFinderSurroundings(PlatformWorld w) { log.add("all"); }
+  }
+
+  public static void main(String[] a) {
+    // mine: a straight tunnel along +x (2 high) at y=30..31, z=0, x=0..40; stone elsewhere; surface above y=64 is air
+    Solid s = (x, y, z) -> {
+      if (y >= 64) return false;
+      boolean tunnel = z == 0 && x >= 0 && x <= 40 && y >= 45 && y <= 46;
+      boolean shaft = x == 20 && z == 0 && y >= 45 && y <= 64; // vertical shaft at the end up to the surface
+      return !(tunnel || shaft);
+    };
+    PlayerCullingConfig cfg = new PlayerCullingConfig();
+    PlayerCullingConfig.Freecam c = cfg.culling.freecam;
+    c.enabled = true; c.protectionY = 60; c.deepDeactivationY = 0; c.ceilingY = 52; c.worlds = new HashSet<>(Set.of("world"));
+    CullShip ship = new CullShip(cfg);
+    World w = new World("world");
+    P p = new P(); p.world = w; p.x = 0.5; p.y = 45; p.z = 0.5;
+    Prov prov = new Prov(s);
+    BaseFinderCuller bf = new BaseFinderCuller(ship, p, new OcclusionCullingInstance(prov), prov);
+
+    // 1. before any pass: nothing
+    check(bf.view() == null, "no view before bootstrap/pass");
+    // 2. bootstrap is fail closed: active, no reveal beyond the sphere
+    bf.bootstrap(w, 0.5, 45, 0.5, false);
+    FreecamView v = bf.view();
+    check(v != null && v.active && v.reveal.isEmpty() && v.isRevealed(1, 45, 0) && !v.isRevealed(20, 45, 0), "bootstrap view masks everything but the sphere");
+    // 3. first pass: player in the tunnel at y=30 (between deep 0 and protectionY 60): path to the surface via the shaft -> active
+    bf.cull();
+    v = bf.view();
+    check(v != null && v.active, "open path to the surface (shaft, 20 blocks away) keeps the protection on");
+    check(v.isRevealed(20, 45, 0) && v.isRevealed(24, 46, 0), "tunnel cells in line of sight are real");
+    check(!v.isRevealed(20, 40, 0), "solid rock far from the tunnel stays masked");
+    check(p.log.stream().anyMatch(x -> x.startsWith("chunks")), "chunks with changed reveal were requested: " + p.log);
+    // 4. skip when still: nothing changes, no new resend
+    int n = p.log.size(); FreecamView before = bf.view();
+    bf.cull();
+    check(bf.view() == before && p.log.size() == n, "a still player: the pass is skipped");
+    // 5. moving re-runs the pass and reveals more of the tunnel
+    p.x = 10.5;
+    bf.cull();
+    check(bf.view() != before && bf.view().isRevealed(30, 45, 0), "after moving 10 blocks the view follows");
+    // 6. activation without a path: seal the shaft -> protection switches off below protectionY (no path, not looking up)
+    Solid sealed = (x, y, z) -> s.at(x, y, z) || (x == 20 && z == 0 && y >= 47 && y <= 64);
+    Prov prov2 = new Prov(sealed);
+    BaseFinderCuller bf2 = new BaseFinderCuller(ship, p, new OcclusionCullingInstance(prov2), prov2);
+    p.log.clear();
+    bf2.bootstrap(w, 10.5, 45, 0.5, false);
+    bf2.cull();
+    check(bf2.view() != null && !bf2.view().active, "sealed mine without a path up: protection off");
+    check(p.log.contains("all"), "switching off resends the surroundings: " + p.log);
+    // 7. looking up turns it on
+    p.pitch = -80; bf2.cull();
+    check(bf2.view().active, "looking up turns the protection on");
+    // 8. teleport hold: bootstrap at target, live position still old -> pass keeps the bootstrap view
+    p.pitch = 0; p.x = 10.5;
+    bf.bootstrap(w, 200.5, 45, 0.5, true);
+    FreecamView boot = bf.view();
+    bf.cull();
+    check(bf.view() == boot, "teleport pending: the pass does not publish a view of the old position");
+    p.x = 200.5; bf.cull();
+    check(bf.view() != boot && bf.view().px == 200, "after arriving the pass publishes the real view");
+    // 9. own chunk not computed: fail closed, bootstrap stays
+    prov.ready = false; p.x = 201.5; w.version++;
+    FreecamView keep = bf.view(); bf.cull();
+    check(bf.view() == keep, "chunk data missing: nothing published");
+    prov.ready = true;
+    // 10. other world: view dropped
+    P p2 = new P(); p2.world = new World("lobby"); p2.x = 0; p2.y = 70; p2.z = 0;
+    BaseFinderCuller bf3 = new BaseFinderCuller(ship, p2, new OcclusionCullingInstance(prov), prov);
+    bf3.cull(); check(bf3.view() == null, "world not in the protected list: no view");
+    // 11. release: an inactive view had nothing masked -> no resend; an active one resends the real chunks
+    p.log.clear(); bf.release();
+    check(bf.view() == null && p.log.isEmpty(), "release of an inactive view: no resend needed");
+    check(bf2.view().active, "bf2 is active (looking up)");
+    p.log.clear(); bf2.release();
+    check(bf2.view() == null && p.log.contains("all"), "release of an active view resends the real chunks");
+    // 12. disabled platform
+    ship.avail = false; BaseFinderCuller bf4 = new BaseFinderCuller(ship, p, new OcclusionCullingInstance(prov), prov); bf4.cull();
+    check(bf4.view() == null, "Base Finder not available: the pass does nothing");
+    terrain(ship);
+    System.out.println("E2E PASS");
+  }
+
+  // ── Terrain Protection on the cull thread ──────────────────────────────────────────────────────────────
+  static boolean box(int x, int y, int z, int x0, int x1, int y0, int y1, int z0, int z1) {
+    return x >= x0 && x <= x1 && y >= y0 && y <= y1 && z >= z0 && z <= z1;
+  }
+  static void sleep(long ms) { try { Thread.sleep(ms); } catch (InterruptedException e) { throw new RuntimeException(e); } }
+
+  static void terrain(CullShip ship) {
+    System.out.println("-- terrain protection");
+    ((CullShip) ship).avail = true; // the check before this one switched it off
+    PlayerCullingConfig cfg = ((de.pianoman911.playerculling.platformcommon.config.YamlConfigHolder<PlayerCullingConfig>) ship.getConfig()).getDelegate();
+    PlayerCullingConfig.Freecam c = cfg.culling.freecam;
+    c.ceilingY = 52; c.protectionY = 60; c.deepDeactivationY = 0; c.terrainProtection = true; c.smartFill = true;
+    int NO = FreecamView.NO_TERRAIN;
+
+    // 1. sealed box (x 0..10, y 5..20, z 0..10), solid elsewhere below the surface
+    Solid sealed = (x, y, z) -> y < 64 && !box(x, y, z, 0, 10, 5, 20, 0, 10);
+    World ow = new World("world", true);
+    P p = new P(); p.world = ow; p.x = 5.5; p.y = 8; p.z = 5.5;
+    Prov prov = new Prov(sealed);
+    BaseFinderCuller bf = new BaseFinderCuller(ship, p, new OcclusionCullingInstance(prov), prov);
+    bf.bootstrap(ow, 5.5, 8, 5.5, false);
+    check(bf.view().terrainFloorY == 32, "bootstrap below ceiling-y assumes sealed: fake floor 32 (fail closed)");
+    bf.cull();
+    check(bf.view().terrainFloorY == 32, "cull thread probe: sealed box keeps the fake surface");
+    check(bf.view().terrainFloorY == 32 && !bf.view().active, "first pass: terrain floor unchanged, hidden range off here (sealed, mid depth)");
+    FreecamView settledView = bf.view(); p.log.clear();
+    ow.version++; sleep(TerrainTracker.RETRY_MS + 80); bf.cull();
+    check(bf.view() == settledView && p.log.isEmpty(), "decision is settled: later passes do not re-probe, republish or resend " + p.log);
+
+    // 2. open cave: shaft to the surface within the probe radius
+    Solid open = (x, y, z) -> y < 64 && !box(x, y, z, 0, 10, 5, 20, 0, 10) && !box(x, y, z, 5, 5, 20, 62, 5, 5);
+    Prov prov2 = new Prov(open);
+    P p2 = new P(); p2.world = ow; p2.x = 5.5; p2.y = 8; p2.z = 5.5;
+    BaseFinderCuller bf2 = new BaseFinderCuller(ship, p2, new OcclusionCullingInstance(prov2), prov2);
+    bf2.bootstrap(ow, 5.5, 8, 5.5, false);
+    check(bf2.view().terrainFloorY == 32, "bootstrap of an open cave is still fail closed");
+    bf2.cull();
+    check(bf2.view().terrainFloorY == NO, "probe finds the way to the surface: no fake terrain");
+    check(p2.log.contains("all"), "floor lifted -> all chunks sent again: " + p2.log);
+
+    // 3. missing chunk data around the player: UNKNOWN keeps the sealed assumption, the answer follows the data
+    Solid tunnel = (x, y, z) -> y < 64 && !box(x, y, z, 0, 10, 5, 20, 0, 10) && !box(x, y, z, 11, 40, 8, 9, 5, 5)
+        && !box(x, y, z, 40, 40, 8, 62, 5, 5);
+    Prov prov3 = new Prov(tunnel);
+    prov3.missing.add(((long) 1 << 32) | 0L); prov3.missing.add(((long) 2 << 32) | 0L); // chunks x=1,2 (z=0)
+    P p3 = new P(); p3.world = ow; p3.x = 5.5; p3.y = 8; p3.z = 5.5;
+    BaseFinderCuller bf3 = new BaseFinderCuller(ship, p3, new OcclusionCullingInstance(prov3), prov3);
+    bf3.bootstrap(ow, 5.5, 8, 5.5, false);
+    bf3.cull();
+    check(bf3.view().terrainFloorY == 32, "neighbour chunks not computed: still assumed sealed (fail closed)");
+    prov3.missing.clear(); ow.version++;
+    sleep(TerrainTracker.RETRY_MS + 80);
+    bf3.cull();
+    check(bf3.view().terrainFloorY == NO, "data arrived: the next probe lifts the fake terrain");
+
+    // 4. climbing: floor rises in 16 block steps, ends at ceiling-y
+    Solid shaft = (x, y, z) -> y < 64 && !box(x, y, z, 0, 10, 5, 50, 0, 10);
+    Prov prov4 = new Prov(shaft);
+    P p4 = new P(); p4.world = ow; p4.x = 5.5; p4.y = 8; p4.z = 5.5;
+    BaseFinderCuller bf4 = new BaseFinderCuller(ship, p4, new OcclusionCullingInstance(prov4), prov4);
+    bf4.bootstrap(ow, 5.5, 8, 5.5, false);
+    bf4.cull();
+    check(bf4.view().terrainFloorY == 32, "tall sealed cave: floor 32 at y=8");
+    p4.y = 30; bf4.cull();
+    check(bf4.view().terrainFloorY == 48, "after climbing to y=30 the floor rose to 48");
+    p4.y = 33; bf4.cull(); check(bf4.view().terrainFloorY == 64, "y=33 -> floor 64");
+    p4.y = 52.5; bf4.cull();
+    check(bf4.view().terrainFloorY == NO, "at ceiling-y the fake surface ends");
+    p4.y = 20; bf4.cull();
+    check(bf4.view().terrainFloorY == NO, "no new fake surface after leaving (like before)");
+
+    // 5. teleport: the pass must not decide for the old place; after arrival it decides for the target
+    Solid two = (x, y, z) -> y < 64 && !box(x, y, z, 0, 10, 5, 20, 0, 10) && !box(x, y, z, 200, 210, 35, 45, 0, 10);
+    Prov prov5 = new Prov(two);
+    P p5 = new P(); p5.world = ow; p5.x = 5.5; p5.y = 8; p5.z = 5.5;
+    BaseFinderCuller bf5 = new BaseFinderCuller(ship, p5, new OcclusionCullingInstance(prov5), prov5);
+    bf5.bootstrap(ow, 5.5, 8, 5.5, false); bf5.cull();
+    bf5.bootstrap(ow, 205.5, 40, 5.5, true);
+    FreecamView boot = bf5.view();
+    check(boot.terrainFloorY == 64 && boot.px == 205, "teleport bootstrap: fake floor for the TARGET height (64), not the old one");
+    bf5.cull();
+    check(bf5.view() == boot, "teleport pending: no result computed for the old position");
+    p5.x = 205.5; p5.y = 40; p5.z = 5.5; bf5.cull();
+    check(bf5.view().px == 205 && bf5.view().terrainFloorY == 64, "arrived: sealed at the target, floor 64");
+
+    // 6. world change without a bootstrap: nothing of the old world's decision may carry over
+    World ow2 = new World("world", true);
+    Prov prov6 = new Prov(open);
+    P p6 = new P(); p6.world = ow; p6.x = 5.5; p6.y = 8; p6.z = 5.5;
+    Prov provSealed = new Prov(sealed);
+    // one cull object, whose data provider answers per world
+    Solid[] now = {sealed};
+    Prov dyn = new Prov((x, y, z) -> now[0].at(x, y, z));
+    BaseFinderCuller bf6 = new BaseFinderCuller(ship, p6, new OcclusionCullingInstance(dyn), dyn);
+    bf6.bootstrap(ow, 5.5, 8, 5.5, false); bf6.cull();
+    check(bf6.view().terrainFloorY == 32, "world A: sealed");
+    now[0] = open; p6.world = ow2; bf6.cull();
+    check(bf6.view().worldId.equals(ow2.id) && bf6.view().terrainFloorY == NO, "world B (open cave): decided fresh, not the stale answer of world A");
+
+    // 7. switched off by config / non overworld
+    c.terrainProtection = false;
+    Prov prov7 = new Prov(sealed); P p7 = new P(); p7.world = ow; p7.x = 5.5; p7.y = 8; p7.z = 5.5;
+    BaseFinderCuller bf7 = new BaseFinderCuller(ship, p7, new OcclusionCullingInstance(prov7), prov7);
+    bf7.bootstrap(ow, 5.5, 8, 5.5, false); bf7.cull();
+    check(bf7.view().terrainFloorY == NO, "terrain-protection: false -> no fake terrain");
+    c.terrainProtection = true;
+    World nether = new World("world", false);
+    P p8 = new P(); p8.world = nether; p8.x = 5.5; p8.y = 8; p8.z = 5.5;
+    BaseFinderCuller bf8 = new BaseFinderCuller(ship, p8, new OcclusionCullingInstance(prov7), prov7);
+    bf8.bootstrap(nether, 5.5, 8, 5.5, false); bf8.cull();
+    check(bf8.view().terrainFloorY == NO, "not the Overworld -> no fake terrain");
+    P p9 = new P(); p9.world = ow; p9.x = 5.5; p9.y = 70; p9.z = 5.5;
+    BaseFinderCuller bf9 = new BaseFinderCuller(ship, p9, new OcclusionCullingInstance(prov7), prov7);
+    bf9.bootstrap(ow, 5.5, 70, 5.5, false);
+    check(bf9.view().terrainFloorY == NO, "bootstrap at/above ceiling-y: no fake terrain");
+
+    // 8a. deterministic: the player is teleported (bootstrap) while a pass for the OLD position is running
+    Prov prov11 = new Prov(sealed); P p11 = new P(); p11.world = ow; p11.x = 5.5; p11.y = 8; p11.z = 5.5;
+    BaseFinderCuller bf11 = new BaseFinderCuller(ship, p11, new OcclusionCullingInstance(prov11), prov11);
+    bf11.bootstrap(ow, 5.5, 8, 5.5, false);
+    prov11.hook = () -> bf11.bootstrap(ow, 205.5, 40, 5.5, true); // "main thread" event in the middle of the pass
+    bf11.cull();
+    check(bf11.view().px == 205 && bf11.view().terrainFloorY == 64, "pass that was running during a teleport is discarded (stale result never overwrites the newer bootstrap)");
+
+    // 8b. smoke test: a cull thread running while the main thread teleports the player around
+    Prov prov10 = new Prov(sealed); P p10 = new P(); p10.world = ow; p10.x = 5.5; p10.y = 8; p10.z = 5.5;
+    BaseFinderCuller bf10 = new BaseFinderCuller(ship, p10, new OcclusionCullingInstance(prov10), prov10);
+    bf10.bootstrap(ow, 5.5, 8, 5.5, false);
+    java.util.concurrent.atomic.AtomicBoolean run = new java.util.concurrent.atomic.AtomicBoolean(true);
+    java.util.concurrent.atomic.AtomicReference<Throwable> err = new java.util.concurrent.atomic.AtomicReference<>();
+    Thread cullThread = new Thread(() -> { try { while (run.get()) bf10.cull(); } catch (Throwable t) { err.set(t); } });
+    cullThread.start();
+    int lastX = 0;
+    for (int i = 0; i < 400; i++) {
+      lastX = (i % 7) * 40;                      // main thread: "teleports" (live position moves first, as in reality)
+      p10.x = lastX + 5.5; p10.y = 8; p10.z = 5.5;
+      bf10.bootstrap(ow, lastX + 5.5, 8, 5.5, i % 2 == 0);
+      if (i % 50 == 0) sleep(2);
+    }
+    sleep(30); run.set(false);
+    try { cullThread.join(2000); } catch (InterruptedException e) { throw new RuntimeException(e); }
+    check(err.get() == null, "smoke: no exception while teleports and cull passes race: " + err.get());
+    bf10.cull(); bf10.cull();
+    check(bf10.view().px == (int) Math.floor(lastX + 5.5), "smoke: after the race the view belongs to the last position");
+    System.out.println("-- terrain protection ok");
+  }
+}
